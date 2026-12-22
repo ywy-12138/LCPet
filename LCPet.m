@@ -12,7 +12,11 @@
 #include <math.h>
 #include <stdio.h>
 #include "LCPetEngine.h"
-#include "ShibaAssets.h"
+// 柴犬三层图外置在 Documents/LCPet/assets/（学 LCUpdateChecker：图片不内嵌 dylib，
+ // 缺失/解码失败自动回退程序绘制形象，绝不因图片闪退）
+static double LCPetShibaBaseFrame[4] = {0.01920, 0.00000, 0.96000, 1.00000};
+static double LCPetShibaHeadFrame[4] = {0.12160, 0.05440, 0.67360, 0.67680};
+static double LCPetShibaTailFrame[4] = {0.63840, 0.53440, 0.34080, 0.40640};
 
 #pragma mark - 进程判定（参考 LCUpdateChecker 的机制，独立实现）
 
@@ -281,14 +285,19 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     UIView *_lidL, *_lidR;
     BOOL _shibaAnimating;
 }
-+ (UIImage *)imageFromB64:(NSString *)b64 {
-    NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
-    UIImage *img = d ? [UIImage imageWithData:d] : nil;
++ (UIImage *)imageFromAsset:(NSString *)name {
+    NSString *dir = [[LCPetDir() stringByAppendingPathComponent:@"assets"] copy];
+    UIImage *img = nil;
+    for (NSString *ext in @[@"webp", @"png"]) {
+        NSString *path = [NSString stringWithFormat:@"%@/%@.%@", dir, name, ext];
+        img = [UIImage imageWithContentsOfFile:path];
+        if (img) break;
+    }
     LCPetLog(img ? @"shiba-image-ok" : @"shiba-image-nil");
     return img;
 }
-- (UIImageView *)layerView:(NSString *)b64 {
-    UIImageView *v = [[UIImageView alloc] initWithImage:[LCPetView imageFromB64:b64]];
+- (UIImageView *)layerView:(NSString *)name {
+    UIImageView *v = [[UIImageView alloc] initWithImage:[LCPetView imageFromAsset:name]];
     v.userInteractionEnabled = NO;
     v.contentMode = UIViewContentModeScaleToFill;
     v.hidden = YES;
@@ -303,11 +312,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         // 第1版3D软陶柴犬：底图 + 头层 + 尾层，分别绕脖子/尾根转动
         LCPetLog(@"shiba-init-begin");
         @try {
-            _shibaBase = [self layerView:LCPetShibaBaseB64];
+            _shibaBase = [self layerView:@"shiba_base"];
             LCPetLog(@"shiba-base-created");
-            _shibaTail = [self layerView:LCPetShibaTailB64];
+            _shibaTail = [self layerView:@"shiba_tail"];
             LCPetLog(@"shiba-tail-created");
-            _shibaHead = [self layerView:LCPetShibaHeadB64];
+            _shibaHead = [self layerView:@"shiba_head"];
             LCPetLog(@"shiba-head-created");
         } @catch (NSException *e) { LCPetLog(@"shiba-init-exception"); }
         UIColor *lid = [UIColor colorWithRed:0.91 green:0.53 blue:0.18 alpha:0.96];
@@ -322,9 +331,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     return self;
 }
 - (BOOL)isShibaImage {
-    return self.expression != LCPetExprEgg; // 只保留柴犬形象
+    // 三层图都在才用图片形象，否则回退程序绘制
+    return self.expression != LCPetExprEgg && _shibaBase.image && _shibaHead.image && _shibaTail.image;
 }
-- (void)place:(UIImageView *)v frame:(const double *)f
+- (void)place:(UIImageView *)v frame:(double *)f
        anchorX:(double)ax anchorY:(double)ay {
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     if (W <= 0 || H <= 0) return;
@@ -341,9 +351,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)layoutShibaLayers {
     CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
     if (W <= 0 || H <= 0) return;
-    [self place:_shibaBase frame:LCPetShibaBaseB64Frame anchorX:0.5 anchorY:0.5];
-    [self place:_shibaTail frame:LCPetShibaTailB64Frame anchorX:0.70 anchorY:0.80];
-    [self place:_shibaHead frame:LCPetShibaHeadB64Frame anchorX:0.46 anchorY:0.64];
+    [self place:_shibaBase frame:LCPetShibaBaseFrame anchorX:0.5 anchorY:0.5];
+    [self place:_shibaTail frame:LCPetShibaTailFrame anchorX:0.70 anchorY:0.80];
+    [self place:_shibaHead frame:LCPetShibaHeadFrame anchorX:0.46 anchorY:0.64];
     _lidL.frame = CGRectMake(W*0.285, H*0.355, W*0.105, H*0.075);
     _lidR.frame = CGRectMake(W*0.525, H*0.355, W*0.105, H*0.075);
     _lidL.layer.cornerRadius = H * 0.035;
@@ -1259,7 +1269,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _needLabel.textColor = [UIColor colorWithRed:0.75 green:0.35 blue:0.15 alpha:1];
     y += 38;
 
-    _skinButtons = @[];
+    _skinButtons = [NSArray array];
     UILabel *sizeTitle = [self labelAt:CGRectMake(x, y, cw - 70, 24) size:16 bold:YES in:scroll];
     sizeTitle.text = @"宠物大小";
     _sizeValueLabel = [self labelAt:CGRectMake(x + cw - 70, y, 70, 24) size:15 bold:NO in:scroll];
