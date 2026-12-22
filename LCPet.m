@@ -287,17 +287,83 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSString *_idlePose;
     NSTimeInterval _poseUntil;
     BOOL _idleStarted;
+    NSMutableDictionary *_animCache; // name -> NSArray<UIImage*> 或 NSNull(缺失)
+    NSString *_currentAnim;
+    BOOL _animLooping;
 }
-+ (UIImage *)imageFromAsset:(NSString *)name {
-    NSString *dir = [[LCPetDir() stringByAppendingPathComponent:@"assets"] copy];
-    UIImage *img = nil;
++ (NSString *)assetPath:(NSString *)name {
+    NSString *dir = [LCPetDir() stringByAppendingPathComponent:@"assets"];
     for (NSString *ext in @[@"webp", @"png"]) {
         NSString *path = [NSString stringWithFormat:@"%@/%@.%@", dir, name, ext];
-        img = [UIImage imageWithContentsOfFile:path];
-        if (img) break;
+        if ([NSFileManager.defaultManager fileExistsAtPath:path]) return path;
     }
+    return nil;
+}
++ (UIImage *)imageFromAsset:(NSString *)name {
+    NSString *path = [self assetPath:name];
+    UIImage *img = path ? [UIImage imageWithContentsOfFile:path] : nil;
     LCPetLog(img ? @"shiba-image-ok" : @"shiba-image-nil");
     return img;
+}
+// 帧动画：assets/anim_<name>_00.webp 起连续编号，探测到断号为止
+- (NSArray *)framesForAnim:(NSString *)name {
+    if (!_animCache) _animCache = [NSMutableDictionary dictionary];
+    id cached = _animCache[name];
+    if (cached) return cached == NSNull.null ? nil : cached;
+    NSMutableArray *frames = [NSMutableArray array];
+    for (int i = 0; i < 256; i++) {
+        NSString *path = [LCPetView assetPath:
+            [NSString stringWithFormat:@"anim_%@_%02d", name, i]];
+        if (!path) break;
+        UIImage *img = [UIImage imageWithContentsOfFile:path];
+        if (!img) break;
+        [frames addObject:img];
+    }
+    NSArray *result = frames.count >= 2 ? [frames copy] : nil;
+    _animCache[name] = result ?: NSNull.null;
+    LCPetLog(result ? [NSString stringWithFormat:@"anim-ok-%@-%lu", name,
+                       (unsigned long)result.count]
+                    : [NSString stringWithFormat:@"anim-missing-%@", name]);
+    return result;
+}
+// 播放帧动画（约 8fps）；loop=YES 循环，否则播一遍后回到状态动画。帧缺失返回 NO
+- (BOOL)playAnim:(NSString *)name loop:(BOOL)loop {
+    if (self.expression == LCPetExprEgg) return NO;
+    if (loop && _animLooping && [_currentAnim isEqualToString:name] &&
+        _poseView.isAnimating) return YES; // 已在循环，别重启
+    NSArray *frames = [self framesForAnim:name];
+    if (!frames) return NO;
+    // 只保留 idle 和当前动画的帧缓存，防多组大帧占内存
+    for (NSString *key in _animCache.allKeys)
+        if (![key isEqualToString:@"idle"] && ![key isEqualToString:name])
+            [_animCache removeObjectForKey:key];
+    double duration = frames.count / 8.0;
+    [_poseView stopAnimating];
+    _poseView.animationImages = frames;
+    _poseView.animationDuration = duration;
+    _poseView.animationRepeatCount = loop ? 0 : 1;
+    _poseView.image = loop ? frames.firstObject : frames.lastObject;
+    _poseView.hidden = NO;
+    [_poseView startAnimating];
+    _currentAnim = [name copy];
+    _animLooping = loop;
+    _poseUntil = loop ? 0 : NSDate.date.timeIntervalSince1970 + duration;
+    if (!loop) { // 播完回到状态动画（idle/睡觉/生病等）
+        __strong LCPetView *strongSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                       (int64_t)((duration + 0.05) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (NSDate.date.timeIntervalSince1970 >= strongSelf->_poseUntil)
+                [strongSelf updateShibaLayers];
+        });
+    }
+    return YES;
+}
+- (void)stopAnim {
+    [_poseView stopAnimating];
+    _poseView.animationImages = nil;
+    _currentAnim = nil;
+    _animLooping = NO;
 }
 - (UIImageView *)layerView:(NSString *)name {
     UIImageView *v = [[UIImageView alloc] initWithImage:[LCPetView imageFromAsset:name]];
@@ -324,9 +390,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     return self;
 }
 - (BOOL)isShibaImage {
-    // 三层图都在才用图片形象，否则回退程序绘制
-    return self.expression != LCPetExprEgg &&
-        [LCPetView imageFromAsset:@"pose_sit"] != nil;
+    // 有帧动画或静态 pose 图就用图片形象，否则回退程序绘制
+    if (self.expression == LCPetExprEgg) return NO;
+    return [LCPetView assetPath:@"anim_idle_00"] != nil ||
+           [LCPetView assetPath:@"pose_sit"] != nil;
 }
 - (void)place:(UIImageView *)v frame:(double *)f
        anchorX:(double)ax anchorY:(double)ay {
@@ -350,20 +417,34 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _idleStarted = YES;
     __block void (^loop)(void) = nil;
     loop = ^{
-        if (self.expression == LCPetExprNormal || self.expression == LCPetExprHappy) {
-            NSArray *poses = @[@"sit", @"stand", @"sit", @"bark", @"stand", @"wave"];
-            _idlePose = poses[arc4random_uniform((uint32_t)poses.count)];
-            if (self.expression == LCPetExprNormal) [self updateShibaLayers];
+        if (self.expression == LCPetExprNormal &&
+            NSDate.date.timeIntervalSince1970 >= _poseUntil) {
+            // 平时 idle 循环，偶尔站起来活动一下再回 idle；
+            // 无帧动画时回退旧的静态 pose 轮换
+            if (![self playAnim:@"stand" loop:NO]) {
+                NSArray *poses = @[@"sit", @"stand", @"sit", @"bark", @"stand", @"wave"];
+                _idlePose = poses[arc4random_uniform((uint32_t)poses.count)];
+                [self updateShibaLayers];
+            }
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), loop);
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), loop);
 }
 - (void)showPose:(NSString *)name seconds:(double)sec {
+    // 一次性动作优先播帧动画，播完自动回状态动画；帧缺失回退静态 pose
+    NSDictionary *animForPose = @{
+        @"wave": @"wave", @"jump": @"wave", @"bark": @"wave",
+        @"frisbee": @"wave", @"eat": @"eat", @"snack": @"eat",
+        @"bath": @"bath", @"sick": @"sick",
+    };
+    NSString *anim = animForPose[name];
+    if (anim && [self playAnim:anim loop:NO]) return;
     UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:name]];
     if (!img) return;
+    [self stopAnim];
     _poseView.image = img;
     _poseView.hidden = NO;
     _poseUntil = NSDate.date.timeIntervalSince1970 + sec;
@@ -378,21 +459,38 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         default: return _idlePose ?: @"sit";
     }
 }
+- (NSString *)stateAnim {
+    switch (self.expression) {
+        case LCPetExprSleeping: case LCPetExprTired: return @"sleep";
+        case LCPetExprSick: case LCPetExprSad: case LCPetExprDirty:
+            return @"sick";
+        case LCPetExprNormal: case LCPetExprHappy: return @"idle";
+        default: return nil; // 饿走静态 pose（无对应帧动画）
+    }
+}
 - (void)updateShibaLayers {
     BOOL show = [self isShibaImage];
     _poseView.hidden = !show;
-    if (!show) return;
+    if (!show) { [self stopAnim]; return; }
     if (NSDate.date.timeIntervalSince1970 >= _poseUntil) {
-        NSString *p = [self poseForExpression];
-        UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:p]];
-        if (img) _poseView.image = img;
+        NSString *anim = [self stateAnim];
+        if (!anim || ![self playAnim:anim loop:YES]) {
+            // 帧缺失回退现有静态 pose 逻辑
+            [self stopAnim];
+            NSString *p = [self poseForExpression];
+            UIImage *img = [LCPetView imageFromAsset:
+                [@"pose_" stringByAppendingString:p]];
+            if (img) _poseView.image = img;
+        }
     }
     [self setNeedsLayout];
 }
 - (void)playHeadShake { [self showPose:@"wave" seconds:1.6]; }
 - (void)playExcitedWag { [self showPose:@"jump" seconds:1.2]; }
 - (void)setExpression:(LCPetExpression)e {
+    BOOL becameHappy = e == LCPetExprHappy && _expression != LCPetExprHappy;
     _expression = e; [self updateShibaLayers]; [self setNeedsDisplay];
+    if (becameHappy) [self showPose:@"wave" seconds:1.6]; // 开心挥爪一遍回 idle
 }
 - (void)setSkin:(NSInteger)skin {
     (void)skin; _skin = LCPetSkinShiba;
