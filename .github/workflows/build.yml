@@ -1,0 +1,38 @@
+name: Build LCPet.dylib
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["dist/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Engine tests
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -I. tests/test_engine.c LCPetEngine.c -lm -o /tmp/test_engine
+          /tmp/test_engine
+      - name: Build dylib with Xcode SDK
+        id: build
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+      - name: Publish result back to repo
+        if: always()
+        run: |
+          mkdir -p dist
+          if [ -f LCPet.dylib ]; then cp LCPet.dylib dist/LCPet.dylib; echo success > dist/build-status.txt; else echo failure > dist/build-status.txt; fi
+          cp build.log dist/build.log 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dist
+          git commit -m "build result [skip ci]" || exit 0
+          git push
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: LCPet-dylib
+          path: LCPet.dylib
