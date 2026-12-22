@@ -214,6 +214,7 @@ static NSString *LCPetSkinName(NSInteger skin) {
 @property (nonatomic) LCPetState state;
 @property (nonatomic, copy) NSString *petName;
 @property (nonatomic) BOOL notificationsEnabled;
+@property (nonatomic) BOOL desktopOnly;
 @property (nonatomic) BOOL isGuest;
 @property (nonatomic, strong) LCPetOverlayView *overlay;
 @property (nonatomic, strong) LCPetWindow *petWindow;
@@ -1236,6 +1237,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSArray<UIProgressView *> *_bars;
     UIButton *_sleepButton;
     UISwitch *_notifSwitch;
+    UISwitch *_desktopSwitch;
     NSArray<UIButton *> *_skinButtons;
     UISlider *_sizeSlider;
     UILabel *_sizeValueLabel;
@@ -1334,6 +1336,18 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     notifHint.text = @"饿了、脏了、困了或生病时提醒你。通知挂在 LiveContainer 名下，"
                      @"免打扰 23:00–08:00，每天最多 3 条。";
     y += 48;
+    UILabel *deskTitle = [self labelAt:CGRectMake(x, y, cw - 60, 28) size:16 bold:YES in:scroll];
+    deskTitle.text = @"仅在桌面显示";
+    _desktopSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(x + cw - 52, y, 52, 32)];
+    [_desktopSwitch addTarget:self action:@selector(onDesktopSwitch:)
+           forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:_desktopSwitch];
+    y += 34;
+    UILabel *deskHint = [self labelAt:CGRectMake(x, y, cw, 40) size:13 bold:NO in:scroll];
+    deskHint.numberOfLines = 2;
+    deskHint.textColor = UIColor.secondaryLabelColor;
+    deskHint.text = @"开启后宠物只待在 LiveContainer 桌面，打开 App 时不再跟进去，桌面和 App 里只会有一只。";
+    y += 48;
     UIButton *test = [self actionButton:@"发送测试通知（3 秒后）"
         frame:CGRectMake(x, y, cw, 44) in:scroll];
     [test addTarget:self action:@selector(onTestNotif) forControlEvents:UIControlEventTouchUpInside];
@@ -1404,6 +1418,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
     [_sleepButton setTitle:s.sleeping ? @"☀️ 唤醒" : @"🌙 睡觉" forState:UIControlStateNormal];
     _notifSwitch.on = m.notificationsEnabled;
+    _desktopSwitch.on = m.desktopOnly;
     _sizeSlider.value = (float)m.petScale;
     _sizeValueLabel.text = [NSString stringWithFormat:@"%.0f%%", m.petScale * 100];
     for (UIButton *cell in _skinButtons) {
@@ -1476,6 +1491,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             }
         }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)onDesktopSwitch:(UISwitch *)sw {
+    LCPetManager *m = LCPetManager.shared;
+    m.desktopOnly = sw.on;
+    [m updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+        extra[@"desktopOnly"] = @(sw.on);
+    }];
+    [self toast:sw.on ? @"已开启：宠物只在桌面显示" : @"已关闭：宠物会跟进 App"];
 }
 - (void)onNotifSwitch:(UISwitch *)sw {
     LCPetManager *m = LCPetManager.shared;
@@ -1609,6 +1632,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if ((self = [super init])) {
         _petName = @"小团子";
         _notificationsEnabled = YES;
+        _desktopOnly = YES; // 默认仅桌面显示，App 内不重复出现
         _petScale = 1.0;
         _skin = LCPetSkinShiba;
         _isGuest = LCPetIsGuestProcess();
@@ -1658,6 +1682,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if ([dict[@"petName"] isKindOfClass:NSString.class]) self.petName = dict[@"petName"];
     if (dict[@"notificationsEnabled"])
         self.notificationsEnabled = [dict[@"notificationsEnabled"] boolValue];
+    if (dict[@"desktopOnly"])
+        self.desktopOnly = [dict[@"desktopOnly"] boolValue];
     _skin = LCPetSkinShiba; // 只保留柴犬形象；用 ivar 避免触发 setSkin 递归
     if (dict[@"petScale"]) self.petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
     [self.overlay refreshFromState:&s];
@@ -1807,6 +1833,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     static BOOL loggedClaim = NO;
     if (!loggedClaim) { loggedClaim = YES; LCPetLog(@"claim-tick-first"); }
     [self ensureOverlay];
+    if (self.desktopOnly && self.isGuest) {
+        self.overlay.hidden = YES; // 仅桌面显示：App 内不出现、不认领
+        return;
+    }
     if (self.isGuest) {
         // guest 认领：写心跳，本体见新鲜心跳自动隐藏自己的宠物
         NSDictionary *claim = @{@"ts": @(NSDate.date.timeIntervalSince1970),
@@ -1819,7 +1849,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         NSDictionary *claim = [NSDictionary dictionaryWithContentsOfFile:LCPetClaimPath()];
         NSTimeInterval ts = [claim[@"ts"] doubleValue];
         BOOL guestActive = ts > 0 && NSDate.date.timeIntervalSince1970 - ts < 2.5;
-        self.overlay.hidden = guestActive || self.panelOpen;
+        self.overlay.hidden = (!self.desktopOnly && guestActive) || self.panelOpen;
     }
 }
 - (void)onResignActive {
