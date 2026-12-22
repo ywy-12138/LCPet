@@ -279,12 +279,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 @property (nonatomic) double weightScale; // 体重轻微横向缩放
 - (void)playHeadShake;
 - (void)playExcitedWag;
+- (void)showPose:(NSString *)name seconds:(double)sec;
 @end
 
 @implementation LCPetView {
-    UIImageView *_shibaBase, *_shibaHead, *_shibaTail;
-    UIView *_lidL, *_lidR;
-    BOOL _shibaAnimating;
+    UIImageView *_poseView;
+    NSString *_idlePose;
+    NSTimeInterval _poseUntil;
+    BOOL _idleStarted;
 }
 + (UIImage *)imageFromAsset:(NSString *)name {
     NSString *dir = [[LCPetDir() stringByAppendingPathComponent:@"assets"] copy];
@@ -310,30 +312,21 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         self.backgroundColor = UIColor.clearColor;
         self.opaque = NO;
         _weightScale = 1.0;
-        // 第1版3D软陶柴犬：底图 + 头层 + 尾层，分别绕脖子/尾根转动
-        LCPetLog(@"shiba-init-begin");
-        @try {
-            _shibaBase = [self layerView:@"shiba_base"];
-            LCPetLog(@"shiba-base-created");
-            _shibaTail = [self layerView:@"shiba_tail"];
-            LCPetLog(@"shiba-tail-created");
-            _shibaHead = [self layerView:@"shiba_head"];
-            LCPetLog(@"shiba-head-created");
-        } @catch (NSException *e) { LCPetLog(@"shiba-init-exception"); }
-        UIColor *lid = [UIColor colorWithRed:0.91 green:0.53 blue:0.18 alpha:0.96];
-        _lidL = [[UIView alloc] initWithFrame:CGRectZero];
-        _lidR = [[UIView alloc] initWithFrame:CGRectZero];
-        _lidL.backgroundColor = lid; _lidR.backgroundColor = lid;
-        _lidL.userInteractionEnabled = NO; _lidR.userInteractionEnabled = NO;
-        _lidL.hidden = YES; _lidR.hidden = YES;
-        [self addSubview:_lidL]; [self addSubview:_lidR];
+        // 整身多动作：pose_*.webp 外置在 Documents/LCPet/assets/
+        _poseView = [[UIImageView alloc] initWithFrame:frame];
+        _poseView.userInteractionEnabled = NO;
+        _poseView.contentMode = UIViewContentModeScaleAspectFit;
+        _poseView.hidden = YES;
+        [self addSubview:_poseView];
+        _idlePose = @"sit";
         [self updateShibaLayers];
     }
     return self;
 }
 - (BOOL)isShibaImage {
     // 三层图都在才用图片形象，否则回退程序绘制
-    return self.expression != LCPetExprEgg && _shibaBase.image && _shibaHead.image && _shibaTail.image;
+    return self.expression != LCPetExprEgg &&
+        [LCPetView imageFromAsset:@"pose_sit"] != nil;
 }
 - (void)place:(UIImageView *)v frame:(double *)f
        anchorX:(double)ax anchorY:(double)ay {
@@ -350,72 +343,54 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
 }
 - (void)layoutShibaLayers {
-    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
-    if (W <= 0 || H <= 0) return;
-    [self place:_shibaBase frame:LCPetShibaBaseFrame anchorX:0.5 anchorY:0.5];
-    [self place:_shibaTail frame:LCPetShibaTailFrame anchorX:0.70 anchorY:0.80];
-    [self place:_shibaHead frame:LCPetShibaHeadFrame anchorX:0.46 anchorY:0.64];
-    _lidL.frame = CGRectMake(W*0.285, H*0.355, W*0.105, H*0.075);
-    _lidR.frame = CGRectMake(W*0.525, H*0.355, W*0.105, H*0.075);
-    _lidL.layer.cornerRadius = H * 0.035;
-    _lidR.layer.cornerRadius = H * 0.035;
+    _poseView.frame = self.bounds;
 }
 - (void)startShibaIdle {
-    if (_shibaAnimating) return;
-    _shibaAnimating = YES;
-    CAKeyframeAnimation *wag = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
-    wag.values = @[@-0.16, @0.16, @-0.16];
-    wag.keyTimes = @[@0, @0.5, @1];
-    wag.duration = 0.55;
-    wag.repeatCount = HUGE_VALF;
-    wag.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    [_shibaTail.layer addAnimation:wag forKey:@"wag"];
-    CAKeyframeAnimation *sway = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
-    sway.values = @[@-0.035, @0.035, @-0.035];
-    sway.keyTimes = @[@0, @0.5, @1];
-    sway.duration = 2.8;
-    sway.repeatCount = HUGE_VALF;
-    sway.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    [_shibaHead.layer addAnimation:sway forKey:@"headSway"];
+    if (_idleStarted) return;
+    _idleStarted = YES;
+    __block void (^loop)(void) = nil;
+    loop = ^{
+        if (self.expression == LCPetExprNormal || self.expression == LCPetExprHappy) {
+            NSArray *poses = @[@"sit", @"stand", @"sit", @"bark", @"stand", @"wave"];
+            _idlePose = poses[arc4random_uniform((uint32_t)poses.count)];
+            if (self.expression == LCPetExprNormal) [self updateShibaLayers];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), loop);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), loop);
+}
+- (void)showPose:(NSString *)name seconds:(double)sec {
+    UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:name]];
+    if (!img) return;
+    _poseView.image = img;
+    _poseView.hidden = NO;
+    _poseUntil = NSDate.date.timeIntervalSince1970 + sec;
+}
+- (NSString *)poseForExpression {
+    switch (self.expression) {
+        case LCPetExprSleeping: case LCPetExprTired: return @"sleep";
+        case LCPetExprSick: return @"sick";
+        case LCPetExprHungry: return @"hungry";
+        case LCPetExprDirty: case LCPetExprSad: return @"sad";
+        case LCPetExprHappy: return @"wave";
+        default: return _idlePose ?: @"sit";
+    }
 }
 - (void)updateShibaLayers {
     BOOL show = [self isShibaImage];
-    _shibaBase.hidden = !show;
-    _shibaTail.hidden = !show;
-    _shibaHead.hidden = !show;
-    BOOL lids = show && (self.blinking || self.expression == LCPetExprSleeping ||
-                         self.expression == LCPetExprHappy);
-    _lidL.hidden = !lids; _lidR.hidden = !lids;
+    _poseView.hidden = !show;
     if (!show) return;
-    [self setNeedsLayout];
-    @try { [self startShibaIdle]; } @catch (NSException *e) {
-        LCPetLog(@"shiba-idle-exception");
+    if (NSDate.date.timeIntervalSince1970 >= _poseUntil) {
+        NSString *p = [self poseForExpression];
+        UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:p]];
+        if (img) _poseView.image = img;
     }
-    // 状态决定摇尾巴/摇头速度：开心快、睡觉几乎停、生病慢
-    float speed = 1.0;
-    if (self.expression == LCPetExprHappy) speed = 1.9;
-    else if (self.expression == LCPetExprHungry) speed = 1.4;
-    else if (self.expression == LCPetExprSleeping) speed = 0.12;
-    else if (self.expression == LCPetExprSick) speed = 0.35;
-    else if (self.expression == LCPetExprSad || self.expression == LCPetExprTired) speed = 0.55;
-    _shibaTail.layer.speed = speed;
-    _shibaHead.layer.speed = MAX(0.25f, speed * 0.8f);
+    [self setNeedsLayout];
 }
-- (void)playHeadShake {
-    if (![self isShibaImage]) return;
-    CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
-    shake.values = @[@0, @-0.13, @0.13, @-0.09, @0.09, @0];
-    shake.duration = 0.55;
-    [_shibaHead.layer addAnimation:shake forKey:@"headShake"];
-    [self playExcitedWag];
-}
-- (void)playExcitedWag {
-    if (![self isShibaImage]) return;
-    CAKeyframeAnimation *wag = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
-    wag.values = @[@0, @-0.28, @0.28, @-0.28, @0.28, @-0.18, @0.18, @0];
-    wag.duration = 0.9;
-    [_shibaTail.layer addAnimation:wag forKey:@"excitedWag"];
-}
+- (void)playHeadShake { [self showPose:@"wave" seconds:1.6]; }
+- (void)playExcitedWag { [self showPose:@"jump" seconds:1.2]; }
 - (void)setExpression:(LCPetExpression)e {
     _expression = e; [self updateShibaLayers]; [self setNeedsDisplay];
 }
@@ -608,6 +583,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (!loggedDraw) { loggedDraw = YES; LCPetLog(@"draw-begin"); }
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     CGFloat w = rect.size.width, h = rect.size.height;
+    if ([self isShibaImage]) return; // 整身动作图已显示
     if (self.expression == LCPetExprEgg) {
         CGRect egg = CGRectMake(w * 0.24, h * 0.12, w * 0.52, h * 0.72);
         [[UIColor colorWithRed:0.98 green:0.94 blue:0.85 alpha:1] setFill];
@@ -1052,22 +1028,26 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)playActionAnimation:(LCPetAction)action {
     switch (action) {
         case LCPetActionMeal: case LCPetActionSnack:
+            [self.petView showPose:(action == LCPetActionMeal ? @"eat" : @"snack") seconds:3];
             [self squash:1.06 scaleY:0.94 rotation:0];
             [self spawnSymbols:@"●" color:[UIColor systemOrangeColor] count:5];
             [self showBubble:action == LCPetActionMeal ? @"啊呜啊呜，好吃！" : @"甜甜的！" seconds:2];
             break;
         case LCPetActionPlay:
+            [self.petView showPose:@"frisbee" seconds:2.5];
             [self hop];
             [self.petView playExcitedWag];
             [self spawnSymbols:@"★" color:[UIColor systemYellowColor] count:6];
             [self showBubble:@"再来一次！" seconds:2];
             break;
         case LCPetActionBath:
+            [self.petView showPose:@"bath" seconds:3];
             [self squash:1.08 scaleY:0.92 rotation:0.05];
             [self spawnSymbols:@"○" color:[UIColor systemTealColor] count:8];
             [self showBubble:@"泡泡浴，香香的～" seconds:2];
             break;
         case LCPetActionClean:
+            [self.petView showPose:@"wave" seconds:2];
             [self spawnSymbols:@"✦" color:[UIColor systemGreenColor] count:5];
             [self showBubble:@"干净啦，谢谢！" seconds:2];
             break;
@@ -1078,6 +1058,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             break;
         }
         case LCPetActionMedicine:
+            [self.petView showPose:@"sick" seconds:2.5];
             [self squash:0.96 scaleY:1.04 rotation:0];
             [self spawnSymbols:@"✚" color:[UIColor systemGreenColor] count:4];
             [self showBubble:@"苦苦的…但好多了" seconds:2.2];
