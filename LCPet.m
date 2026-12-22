@@ -1609,8 +1609,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 // 锁内：读档 → 结算 → 执行 block → 原子写回。防本体/guest 双进程重复衰减。
 - (void)updateOffline:(BOOL)offline
                 block:(void (^)(LCPetState *s, NSMutableDictionary *extra))block {
+    static BOOL updating = NO;
+    if (updating) { LCPetLog(@"save-reentrant-skip"); return; }
+    updating = YES;
     NSString *path = LCPetSavePath();
-    if (!path.length) return;
+    if (!path.length) { updating = NO; return; }
     NSString *lockPath = [path stringByAppendingString:@".lock"];
     int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR, 0644);
     BOOL locked = NO;
@@ -1645,13 +1648,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if ([dict[@"petName"] isKindOfClass:NSString.class]) self.petName = dict[@"petName"];
     if (dict[@"notificationsEnabled"])
         self.notificationsEnabled = [dict[@"notificationsEnabled"] boolValue];
-    self.skin = LCPetSkinShiba; // 只保留柴犬形象
+    _skin = LCPetSkinShiba; // 只保留柴犬形象；用 ivar 避免触发 setSkin 递归
     if (dict[@"petScale"]) self.petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
     [self.overlay refreshFromState:&s];
   } @catch (NSException *e) {
     NSLog(@"[LCPet] update failed: %@ %@", e.name, e.reason);
   } @finally {
     if (fd >= 0) { if (locked) flock(fd, LOCK_UN); close(fd); }
+    updating = NO;
   }
 }
 
@@ -1849,7 +1853,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [self updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
         extra[@"skin"] = @(skin);
     }];
-    self.skin = skin;
+    _skin = skin;
     LCPetState s = self.state;
     [self.overlay refreshFromState:&s];
     [self.overlay playPettingAnimation];
