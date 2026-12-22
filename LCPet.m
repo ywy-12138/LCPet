@@ -1,0 +1,2077 @@
+// LCPet.m — LiveContainer 桌面养成宠物插件（单 dylib，原型）
+// 只做宠物：无更新检测、无联网、无服务器推送。通知为 UserNotifications 本地通知。
+// 养成规则在 LCPetEngine.c（纯 C，可离线测试）；本文件只负责 UI/存档/通知。
+#import <UIKit/UIKit.h>
+#import <UserNotifications/UserNotifications.h>
+#import <QuartzCore/QuartzCore.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdio.h>
+#include "LCPetEngine.h"
+#include "ShibaAssets.h"
+
+#pragma mark - 进程判定（参考 LCUpdateChecker 的机制，独立实现）
+
+static BOOL LCPetPathInGuestApps(NSString *path) {
+    return path.length && [path containsString:@"/Documents/Applications/"];
+}
+static BOOL LCPetBoolSignal(NSString *name) {
+    @try {
+        SEL sel = NSSelectorFromString(name);
+        if ([NSUserDefaults respondsToSelector:sel])
+            return ((BOOL (*)(id, SEL))[NSUserDefaults methodForSelector:sel])(
+                NSUserDefaults.class, sel);
+    } @catch (NSException *e) {}
+    return NO;
+}
+static BOOL LCPetIsGuestProcess(void) {
+    @try {
+        for (NSString *name in @[@"guestAppInfo", @"lcGuestAppId"]) {
+            SEL sel = NSSelectorFromString(name);
+            if ([NSUserDefaults respondsToSelector:sel] &&
+                ((id (*)(id, SEL))[NSUserDefaults methodForSelector:sel])(
+                    NSUserDefaults.class, sel))
+                return YES;
+        }
+        SEL lmb = NSSelectorFromString(@"lcMainBundle");
+        if ([NSUserDefaults respondsToSelector:lmb]) {
+            NSBundle *orig = ((id (*)(id, SEL))[NSUserDefaults methodForSelector:lmb])(
+                NSUserDefaults.class, lmb);
+            if (orig && ![orig.bundlePath isEqualToString:NSBundle.mainBundle.bundlePath])
+                return YES;
+        }
+        const char *home = getenv("HOME"), *lcHome = getenv("LC_HOME_PATH");
+        if (home && lcHome && strcmp(home, lcHome) != 0) return YES;
+    } @catch (NSException *e) {}
+    if (LCPetPathInGuestApps(NSHomeDirectory())) return YES;
+    if (LCPetPathInGuestApps(NSBundle.mainBundle.bundlePath)) return YES;
+    if (LCPetPathInGuestApps(NSBundle.mainBundle.executablePath)) return YES;
+    return NO;
+}
+static BOOL LCPetIsExtension(void) {
+    NSString *p = NSBundle.mainBundle.bundlePath ?: @"";
+    return [p containsString:@".appex/"] || [p hasSuffix:@".appex"];
+}
+
+// 从 guest 路径反推 LiveContainer 本体 Documents（guest 在
+// 本体 Documents/Applications/<App>/… 之下），保证本体与 guest 共用存档。
+static NSString *LCPetDeriveHostDocuments(NSString *path) {
+    if (!path.length) return nil;
+    NSArray<NSString *> *parts = path.pathComponents;
+    for (NSUInteger i = 0; i + 1 < parts.count; i++) {
+        if ([parts[i] isEqual:@"Documents"] && [parts[i + 1] isEqual:@"Applications"])
+            return [NSString pathWithComponents:[parts subarrayWithRange:NSMakeRange(0, i + 1)]];
+    }
+    return nil;
+}
+static NSString *LCPetDocuments(void) {
+    const char *lcHome = getenv("LC_HOME_PATH");
+    NSString *lcHomeStr = lcHome ? [NSString stringWithUTF8String:lcHome] : nil;
+    NSString *derived = LCPetDeriveHostDocuments(lcHomeStr)
+        ?: LCPetDeriveHostDocuments(NSHomeDirectory())
+        ?: LCPetDeriveHostDocuments(NSSearchPathForDirectoriesInDomains(
+               NSDocumentDirectory, NSUserDomainMask, YES).firstObject);
+    if (derived) return derived;
+    if (lcHomeStr.isAbsolutePath && !LCPetPathInGuestApps(lcHomeStr))
+        return [lcHomeStr stringByAppendingPathComponent:@"Documents"];
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+}
+static NSString *LCPetDir(void) {
+    NSString *dir = [LCPetDocuments() stringByAppendingPathComponent:@"LCPet"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES attributes:nil error:NULL];
+    return dir;
+}
+static NSString *LCPetSavePath(void) { return [LCPetDir() stringByAppendingPathComponent:@"save.plist"]; }
+static NSString *LCPetClaimPath(void) { return [LCPetDir() stringByAppendingPathComponent:@"claim.plist"]; }
+static void LCPetLog(NSString *stage) {
+    @try {
+        NSString *line = [NSString stringWithFormat:@"%@ stage=%@ process=%@ guest=%d\n",
+            NSDate.date, stage, NSProcessInfo.processInfo.processName ?: @"?",
+            LCPetIsGuestProcess()];
+        NSString *path = [LCPetDir() stringByAppendingPathComponent:@"diag.log"];
+        FILE *f = fopen(path.fileSystemRepresentation, "a");
+        if (f) { fputs(line.UTF8String, f); fclose(f); }
+    } @catch (NSException *e) {}
+}
+
+#pragma mark - 存档序列化
+
+static void LCPetStateToDict(const LCPetState *s, NSMutableDictionary *d) {
+    d[@"fullness"] = @(s->fullness); d[@"mood"] = @(s->mood);
+    d[@"cleanliness"] = @(s->cleanliness); d[@"energy"] = @(s->energy);
+    d[@"health"] = @(s->health); d[@"affection"] = @(s->affection);
+    d[@"growth"] = @(s->growth); d[@"weight"] = @(s->weight);
+    d[@"stage"] = @(s->stage); d[@"personality"] = @(s->personality);
+    d[@"adultForm"] = @(s->adultForm); d[@"sleeping"] = @(s->sleeping);
+    d[@"sick"] = @(s->sick); d[@"critical"] = @(s->critical);
+    d[@"eggTaps"] = @(s->eggTaps); d[@"messCount"] = @(s->messCount);
+    d[@"careMistakes"] = @(s->careMistakes); d[@"sickCount"] = @(s->sickCount);
+    d[@"bornAt"] = @(s->bornAt); d[@"hatchedAt"] = @(s->hatchedAt);
+    d[@"lastSettledAt"] = @(s->lastSettledAt); d[@"sleepStartedAt"] = @(s->sleepStartedAt);
+    d[@"nextMessAt"] = @(s->nextMessAt); d[@"messSinceAt"] = @(s->messSinceAt);
+    d[@"lastPetAt"] = @(s->lastPetAt); d[@"lastMedicineAt"] = @(s->lastMedicineAt);
+    d[@"lastSnackAt"] = @(s->lastSnackAt); d[@"snackStreak"] = @(s->snackStreak);
+    d[@"growthDay"] = @(s->growthDay); d[@"dailyGrowth"] = @(s->dailyGrowth);
+    d[@"dailyComfortGrowth"] = @(s->dailyComfortGrowth);
+    d[@"comfortSeconds"] = @(s->comfortSeconds);
+    d[@"affectionGrowthMark"] = @(s->affectionGrowthMark);
+    d[@"mistakeDay"] = @(s->mistakeDay); d[@"mistakeMaskToday"] = @(s->mistakeMaskToday);
+    d[@"habitPlay"] = @(s->habitPlay); d[@"habitPet"] = @(s->habitPet);
+    d[@"habitSnack"] = @(s->habitSnack); d[@"habitMeal"] = @(s->habitMeal);
+    d[@"habitBath"] = @(s->habitBath);
+    NSMutableArray *lg = [NSMutableArray array];
+    for (int i = 0; i < 6; i++) [lg addObject:@(s->lastGrowthAt[i])];
+    d[@"lastGrowthAt"] = lg;
+    d[@"schemaVersion"] = @1;
+}
+static void LCPetStateFromDict(LCPetState *s, NSDictionary *d, LCPetTime now) {
+    LCPetInit(s, now, (unsigned)now);
+    if (![d isKindOfClass:NSDictionary.class] || !d[@"stage"]) return;
+    #define LCPET_D(key, field) if (d[key]) s->field = [d[key] doubleValue]
+    #define LCPET_I(key, field) if (d[key]) s->field = [d[key] intValue]
+    #define LCPET_T(key, field) if (d[key]) s->field = [d[key] longLongValue]
+    LCPET_D(@"fullness", fullness); LCPET_D(@"mood", mood);
+    LCPET_D(@"cleanliness", cleanliness); LCPET_D(@"energy", energy);
+    LCPET_D(@"health", health); LCPET_D(@"affection", affection);
+    LCPET_D(@"growth", growth); LCPET_D(@"weight", weight);
+    LCPET_I(@"stage", stage); LCPET_I(@"personality", personality);
+    LCPET_I(@"adultForm", adultForm); LCPET_I(@"sleeping", sleeping);
+    LCPET_I(@"sick", sick); LCPET_I(@"critical", critical);
+    LCPET_I(@"eggTaps", eggTaps); LCPET_I(@"messCount", messCount);
+    LCPET_I(@"careMistakes", careMistakes); LCPET_I(@"sickCount", sickCount);
+    LCPET_T(@"bornAt", bornAt); LCPET_T(@"hatchedAt", hatchedAt);
+    LCPET_T(@"lastSettledAt", lastSettledAt); LCPET_T(@"sleepStartedAt", sleepStartedAt);
+    LCPET_T(@"nextMessAt", nextMessAt); LCPET_T(@"messSinceAt", messSinceAt);
+    LCPET_T(@"lastPetAt", lastPetAt); LCPET_T(@"lastMedicineAt", lastMedicineAt);
+    LCPET_T(@"lastSnackAt", lastSnackAt); LCPET_I(@"snackStreak", snackStreak);
+    if (d[@"growthDay"]) s->growthDay = [d[@"growthDay"] longLongValue];
+    LCPET_I(@"dailyGrowth", dailyGrowth);
+    LCPET_I(@"dailyComfortGrowth", dailyComfortGrowth);
+    LCPET_D(@"comfortSeconds", comfortSeconds);
+    LCPET_D(@"affectionGrowthMark", affectionGrowthMark);
+    if (d[@"mistakeDay"]) s->mistakeDay = [d[@"mistakeDay"] longLongValue];
+    LCPET_I(@"mistakeMaskToday", mistakeMaskToday);
+    LCPET_I(@"habitPlay", habitPlay); LCPET_I(@"habitPet", habitPet);
+    LCPET_I(@"habitSnack", habitSnack); LCPET_I(@"habitMeal", habitMeal);
+    LCPET_I(@"habitBath", habitBath);
+    NSArray *lg = d[@"lastGrowthAt"];
+    if ([lg isKindOfClass:NSArray.class])
+        for (NSUInteger i = 0; i < lg.count && i < 6; i++)
+            s->lastGrowthAt[i] = [lg[i] longLongValue];
+    #undef LCPET_D
+    #undef LCPET_I
+    #undef LCPET_T
+}
+
+#pragma mark - 前向声明
+
+// 内置形象（同一套程序绘制/动画系统参数化实现，无版权素材）
+typedef NS_ENUM(NSInteger, LCPetSkin) {
+    LCPetSkinCat = 0,   // 奶团猫
+    LCPetSkinShiba,     // 柴犬团子
+    LCPetSkinBear,      // 小熊
+    LCPetSkinRabbit,    // 垂耳兔
+    LCPetSkinFrog,      // 青蛙
+    LCPetSkinRobot,     // 小机器人
+    LCPetSkinCount
+};
+static NSString *LCPetSkinName(NSInteger skin) {
+    static NSArray *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ names = @[@"Q版猫咪", @"Q版柴犬", @"小熊",
+                                      @"垂耳兔", @"青蛙", @"小机器人"]; });
+    return (skin >= 0 && skin < LCPetSkinCount) ? names[skin] : names[0];
+}
+
+@class LCPetOverlayView;
+// 宠物专用透明窗口：不依赖宿主 key window 是否就绪/层级，默认直接显示在桌面上。
+// hitTest 只拦截宠物/气泡区域，其余触摸穿透到 LiveContainer。
+@interface LCPetWindow : UIWindow
+@property (nonatomic, assign) UIView *overlay;
+@end
+@implementation LCPetWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!self.overlay || self.overlay.hidden) return nil;
+    CGRect f = self.overlay.frame;
+    CGFloat sc = f.size.width / 160.0;
+    CGRect pet = CGRectMake(f.origin.x + 28 * sc, f.origin.y + 46 * sc, 104 * sc, 104 * sc);
+    CGRect bubble = CGRectMake(f.origin.x + 5 * sc, f.origin.y + 2 * sc, 150 * sc, 46 * sc);
+    if (CGRectContainsPoint(pet, point) || CGRectContainsPoint(bubble, point))
+        return self.overlay;
+    return nil;
+}
+@end
+@interface LCPetManager : NSObject
+@property (nonatomic) LCPetState state;
+@property (nonatomic, copy) NSString *petName;
+@property (nonatomic) BOOL notificationsEnabled;
+@property (nonatomic) BOOL isGuest;
+@property (nonatomic, strong) LCPetOverlayView *overlay;
+@property (nonatomic, strong) LCPetWindow *petWindow;
+@property (nonatomic) BOOL panelOpen;
+@property (nonatomic) NSInteger skin; // LCPetSkin，持久化在存档
+@property (nonatomic) double petScale; // 0.6–1.8，持久化在存档
++ (instancetype)shared;
+- (void)start;
+- (void)updateOffline:(BOOL)offline block:(void (^)(LCPetState *s, NSMutableDictionary *extra))block;
+- (LCPetActionResult)performAction:(NSInteger)action; // 见 LCPetAction 枚举
+- (void)petTouched;       // 点按/抚摸结束：结算数值并播动画
+- (void)showPanel;
+- (void)scheduleNotifications;
+- (void)requestNotificationAuth:(void (^)(BOOL granted))done;
+- (void)sendTestNotification;
+- (NSString *)needText;
+- (void)setSkin:(NSInteger)skin; // 切换形象：立即生效并持久化
+- (void)applyPetScale:(double)scale persist:(BOOL)persist;
+@end
+
+typedef NS_ENUM(NSInteger, LCPetAction) {
+    LCPetActionMeal, LCPetActionSnack, LCPetActionPlay, LCPetActionBath,
+    LCPetActionClean, LCPetActionSleepWake, LCPetActionMedicine
+};
+
+static UIViewController *LCPetTopVC(void) {
+    UIWindow *win = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows)
+            if (w.isKeyWindow) { win = w; break; }
+        if (win) break;
+    }
+    if (!win) win = UIApplication.sharedApplication.windows.firstObject;
+    UIViewController *vc = win.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+static UIWindow *LCPetKeyWindow(void) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows)
+            if (w.isKeyWindow && w.windowLevel == UIWindowLevelNormal) return w;
+    }
+    for (UIWindow *w in UIApplication.sharedApplication.windows)
+        if (w.windowLevel == UIWindowLevelNormal && !w.hidden) return w;
+    return nil;
+}
+
+#pragma mark - 程序绘制的原创小宠物（无版权素材）
+
+typedef NS_ENUM(NSInteger, LCPetExpression) {
+    LCPetExprNormal, LCPetExprHappy, LCPetExprSad, LCPetExprHungry,
+    LCPetExprDirty, LCPetExprTired, LCPetExprSleeping, LCPetExprSick, LCPetExprEgg
+};
+
+@interface LCPetView : UIView
+@property (nonatomic) NSInteger skin; // LCPetSkin
+@property (nonatomic) LCPetExpression expression;
+@property (nonatomic) BOOL blinking;
+@property (nonatomic) int eggTaps;
+@property (nonatomic) double weightScale; // 体重轻微横向缩放
+- (void)playHeadShake;
+- (void)playExcitedWag;
+@end
+
+@implementation LCPetView {
+    UIImageView *_shibaBase, *_shibaHead, *_shibaTail;
+    UIView *_lidL, *_lidR;
+    BOOL _shibaAnimating;
+}
++ (UIImage *)imageFromB64:(NSString *)b64 {
+    NSData *d = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+    UIImage *img = d ? [UIImage imageWithData:d] : nil;
+    LCPetLog(img ? @"shiba-image-ok" : @"shiba-image-nil");
+    return img;
+}
+- (UIImageView *)layerView:(NSString *)b64 {
+    UIImageView *v = [[UIImageView alloc] initWithImage:[LCPetView imageFromB64:b64]];
+    v.userInteractionEnabled = NO;
+    v.contentMode = UIViewContentModeScaleToFill;
+    v.hidden = YES;
+    [self addSubview:v];
+    return v;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.opaque = NO;
+        _weightScale = 1.0;
+        // 第1版3D软陶柴犬：底图 + 头层 + 尾层，分别绕脖子/尾根转动
+        LCPetLog(@"shiba-init-begin");
+        @try {
+            _shibaBase = [self layerView:LCPetShibaBaseB64];
+            LCPetLog(@"shiba-base-created");
+            _shibaTail = [self layerView:LCPetShibaTailB64];
+            LCPetLog(@"shiba-tail-created");
+            _shibaHead = [self layerView:LCPetShibaHeadB64];
+            LCPetLog(@"shiba-head-created");
+        } @catch (NSException *e) { LCPetLog(@"shiba-init-exception"); }
+        UIColor *lid = [UIColor colorWithRed:0.91 green:0.53 blue:0.18 alpha:0.96];
+        _lidL = [[UIView alloc] initWithFrame:CGRectZero];
+        _lidR = [[UIView alloc] initWithFrame:CGRectZero];
+        _lidL.backgroundColor = lid; _lidR.backgroundColor = lid;
+        _lidL.userInteractionEnabled = NO; _lidR.userInteractionEnabled = NO;
+        _lidL.hidden = YES; _lidR.hidden = YES;
+        [self addSubview:_lidL]; [self addSubview:_lidR];
+        [self updateShibaLayers];
+    }
+    return self;
+}
+- (BOOL)isShibaImage {
+    return self.expression != LCPetExprEgg; // 只保留柴犬形象
+}
+- (void)place:(UIImageView *)v frame:(const double *)f
+       anchorX:(double)ax anchorY:(double)ay {
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    if (W <= 0 || H <= 0) return;
+    v.layer.anchorPoint = CGPointMake((ax - f[0]) / f[2], (ay - f[1]) / f[3]);
+    v.layer.bounds = CGRectMake(0, 0, W * f[2], H * f[3]);
+    v.layer.position = CGPointMake(W * ax, H * ay);
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    @try { [self layoutShibaLayers]; } @catch (NSException *e) {
+        LCPetLog(@"shiba-layout-exception");
+    }
+}
+- (void)layoutShibaLayers {
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    if (W <= 0 || H <= 0) return;
+    [self place:_shibaBase frame:LCPetShibaBaseB64Frame anchorX:0.5 anchorY:0.5];
+    [self place:_shibaTail frame:LCPetShibaTailB64Frame anchorX:0.70 anchorY:0.80];
+    [self place:_shibaHead frame:LCPetShibaHeadB64Frame anchorX:0.46 anchorY:0.64];
+    _lidL.frame = CGRectMake(W*0.285, H*0.355, W*0.105, H*0.075);
+    _lidR.frame = CGRectMake(W*0.525, H*0.355, W*0.105, H*0.075);
+    _lidL.layer.cornerRadius = H * 0.035;
+    _lidR.layer.cornerRadius = H * 0.035;
+}
+- (void)startShibaIdle {
+    if (_shibaAnimating) return;
+    _shibaAnimating = YES;
+    CAKeyframeAnimation *wag = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+    wag.values = @[@-0.16, @0.16, @-0.16];
+    wag.keyTimes = @[@0, @0.5, @1];
+    wag.duration = 0.55;
+    wag.repeatCount = HUGE_VALF;
+    wag.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [_shibaTail.layer addAnimation:wag forKey:@"wag"];
+    CAKeyframeAnimation *sway = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+    sway.values = @[@-0.035, @0.035, @-0.035];
+    sway.keyTimes = @[@0, @0.5, @1];
+    sway.duration = 2.8;
+    sway.repeatCount = HUGE_VALF;
+    sway.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [_shibaHead.layer addAnimation:sway forKey:@"headSway"];
+}
+- (void)updateShibaLayers {
+    BOOL show = [self isShibaImage];
+    _shibaBase.hidden = !show;
+    _shibaTail.hidden = !show;
+    _shibaHead.hidden = !show;
+    BOOL lids = show && (self.blinking || self.expression == LCPetExprSleeping ||
+                         self.expression == LCPetExprHappy);
+    _lidL.hidden = !lids; _lidR.hidden = !lids;
+    if (!show) return;
+    [self setNeedsLayout];
+    @try { [self startShibaIdle]; } @catch (NSException *e) {
+        LCPetLog(@"shiba-idle-exception");
+    }
+    // 状态决定摇尾巴/摇头速度：开心快、睡觉几乎停、生病慢
+    float speed = 1.0;
+    if (self.expression == LCPetExprHappy) speed = 1.9;
+    else if (self.expression == LCPetExprHungry) speed = 1.4;
+    else if (self.expression == LCPetExprSleeping) speed = 0.12;
+    else if (self.expression == LCPetExprSick) speed = 0.35;
+    else if (self.expression == LCPetExprSad || self.expression == LCPetExprTired) speed = 0.55;
+    _shibaTail.layer.speed = speed;
+    _shibaHead.layer.speed = MAX(0.25f, speed * 0.8f);
+}
+- (void)playHeadShake {
+    if (![self isShibaImage]) return;
+    CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+    shake.values = @[@0, @-0.13, @0.13, @-0.09, @0.09, @0];
+    shake.duration = 0.55;
+    [_shibaHead.layer addAnimation:shake forKey:@"headShake"];
+    [self playExcitedWag];
+}
+- (void)playExcitedWag {
+    if (![self isShibaImage]) return;
+    CAKeyframeAnimation *wag = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+    wag.values = @[@0, @-0.28, @0.28, @-0.28, @0.28, @-0.18, @0.18, @0];
+    wag.duration = 0.9;
+    [_shibaTail.layer addAnimation:wag forKey:@"excitedWag"];
+}
+- (void)setExpression:(LCPetExpression)e {
+    _expression = e; [self updateShibaLayers]; [self setNeedsDisplay];
+}
+- (void)setSkin:(NSInteger)skin {
+    (void)skin; _skin = LCPetSkinShiba;
+    [self updateShibaLayers]; [self setNeedsDisplay];
+}
+- (void)setBlinking:(BOOL)b {
+    _blinking = b; [self updateShibaLayers]; [self setNeedsDisplay];
+}
+// Q版猫咪 / 柴犬：大头小身、腮红、大眼睛；表情与眨眼共用状态
+- (void)qOval:(CGRect)r color:(UIColor *)c {
+    [c setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:r] fill];
+}
+- (void)qTri:(CGPoint)a b:(CGPoint)b c:(CGPoint)c color:(UIColor *)color {
+    [color setFill];
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:a]; [p addLineToPoint:b]; [p addLineToPoint:c]; [p closePath]; [p fill];
+}
+- (void)qLine:(CGPoint)a b:(CGPoint)b width:(CGFloat)width color:(UIColor *)c {
+    [c setStroke];
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:a]; [p addLineToPoint:b];
+    p.lineWidth = width; p.lineCapStyle = kCGLineCapRound; [p stroke];
+}
+- (void)qEyes:(CGFloat)w h:(CGFloat)h y:(CGFloat)y {
+    UIColor *dark = [UIColor colorWithRed:0.16 green:0.10 blue:0.08 alpha:1];
+    BOOL closed = self.blinking || self.expression == LCPetExprSleeping ||
+                  self.expression == LCPetExprHappy;
+    for (int side = 0; side < 2; side++) {
+        CGFloat ex = side == 0 ? w * 0.35 : w * 0.65;
+        if (self.expression == LCPetExprSick) {
+            CGFloat r = w * 0.04;
+            [self qLine:CGPointMake(ex-r,y-r) b:CGPointMake(ex+r,y+r) width:w*0.035 color:dark];
+            [self qLine:CGPointMake(ex+r,y-r) b:CGPointMake(ex-r,y+r) width:w*0.035 color:dark];
+        } else if (closed) {
+            [dark setStroke];
+            UIBezierPath *arc = [UIBezierPath bezierPath];
+            CGFloat dir = self.expression == LCPetExprHappy ? -1 : 1;
+            [arc moveToPoint:CGPointMake(ex - w*0.065, y)];
+            [arc addQuadCurveToPoint:CGPointMake(ex + w*0.065, y)
+                        controlPoint:CGPointMake(ex, y + dir * h * 0.055)];
+            arc.lineWidth = w * 0.04; arc.lineCapStyle = kCGLineCapRound; [arc stroke];
+        } else {
+            [self qOval:CGRectMake(ex-w*0.055, y-h*0.075, w*0.11, h*0.15) color:dark];
+            [self qOval:CGRectMake(ex-w*0.02, y-h*0.055, w*0.04, h*0.045) color:UIColor.whiteColor];
+            [self qOval:CGRectMake(ex+w*0.015, y+h*0.025, w*0.022, h*0.025)
+                  color:[UIColor colorWithWhite:1 alpha:0.85]];
+        }
+    }
+}
+- (void)qBlush:(CGFloat)w h:(CGFloat)h y:(CGFloat)y {
+    UIColor *blush = [UIColor colorWithRed:1 green:0.62 blue:0.68 alpha:0.55];
+    [self qOval:CGRectMake(w*0.14, y, w*0.16, h*0.07) color:blush];
+    [self qOval:CGRectMake(w*0.70, y, w*0.16, h*0.07) color:blush];
+}
+- (void)drawQCat:(CGFloat)w h:(CGFloat)h {
+    UIColor *cream = self.expression == LCPetExprSick
+        ? [UIColor colorWithRed:0.86 green:0.90 blue:0.80 alpha:1]
+        : [UIColor colorWithRed:1 green:0.90 blue:0.76 alpha:1];
+    UIColor *orange = [UIColor colorWithRed:0.98 green:0.66 blue:0.36 alpha:1];
+    UIColor *pink = [UIColor colorWithRed:1 green:0.62 blue:0.70 alpha:1];
+    UIColor *dark = [UIColor colorWithRed:0.30 green:0.20 blue:0.14 alpha:1];
+    // 尾巴（右侧弯起，橙色尖）
+    [cream setStroke];
+    UIBezierPath *tail = [UIBezierPath bezierPath];
+    [tail moveToPoint:CGPointMake(w*0.72, h*0.86)];
+    [tail addQuadCurveToPoint:CGPointMake(w*0.94, h*0.58)
+                 controlPoint:CGPointMake(w*0.98, h*0.86)];
+    tail.lineWidth = w * 0.13; tail.lineCapStyle = kCGLineCapRound; [tail stroke];
+    [orange setStroke];
+    UIBezierPath *tailTip = [UIBezierPath bezierPath];
+    [tailTip moveToPoint:CGPointMake(w*0.93, h*0.66)];
+    [tailTip addQuadCurveToPoint:CGPointMake(w*0.94, h*0.58)
+                    controlPoint:CGPointMake(w*0.95, h*0.62)];
+    tailTip.lineWidth = w * 0.13; tailTip.lineCapStyle = kCGLineCapRound; [tailTip stroke];
+    // 小身体 + 肚皮 + 脚
+    [self qOval:CGRectMake(w*0.28, h*0.70, w*0.44, h*0.26) color:cream];
+    [self qOval:CGRectMake(w*0.39, h*0.76, w*0.22, h*0.17) color:UIColor.whiteColor];
+    [self qOval:CGRectMake(w*0.24, h*0.90, w*0.20, h*0.08) color:cream];
+    [self qOval:CGRectMake(w*0.56, h*0.90, w*0.20, h*0.08) color:cream];
+    // 耳朵
+    [self qTri:CGPointMake(w*0.14,h*0.34) b:CGPointMake(w*0.18,h*0.06) c:CGPointMake(w*0.42,h*0.22) color:cream];
+    [self qTri:CGPointMake(w*0.86,h*0.34) b:CGPointMake(w*0.82,h*0.06) c:CGPointMake(w*0.58,h*0.22) color:cream];
+    [self qTri:CGPointMake(w*0.20,h*0.29) b:CGPointMake(w*0.22,h*0.14) c:CGPointMake(w*0.36,h*0.22) color:pink];
+    [self qTri:CGPointMake(w*0.80,h*0.29) b:CGPointMake(w*0.78,h*0.14) c:CGPointMake(w*0.64,h*0.22) color:pink];
+    // 大头 + 脸颊毛
+    [self qOval:CGRectMake(w*0.07, h*0.16, w*0.86, h*0.62) color:cream];
+    [self qTri:CGPointMake(w*0.08,h*0.55) b:CGPointMake(w*0.01,h*0.66) c:CGPointMake(w*0.16,h*0.68) color:cream];
+    [self qTri:CGPointMake(w*0.92,h*0.55) b:CGPointMake(w*0.99,h*0.66) c:CGPointMake(w*0.84,h*0.68) color:cream];
+    // 额头条纹 + 头顶呆毛
+    for (int i = -1; i <= 1; i++)
+        [self qLine:CGPointMake(w*(0.50+i*0.09), h*0.20)
+                  b:CGPointMake(w*(0.50+i*0.09), h*0.28) width:w*0.035 color:orange];
+    [self qLine:CGPointMake(w*0.50,h*0.17) b:CGPointMake(w*0.46,h*0.08) width:w*0.03 color:cream];
+    [self qLine:CGPointMake(w*0.53,h*0.17) b:CGPointMake(w*0.58,h*0.09) width:w*0.03 color:cream];
+    [self qEyes:w h:h y:h*0.47];
+    [self qBlush:w h:h y:h*0.56];
+    // 鼻子 + ω 嘴 + 胡须
+    [self qOval:CGRectMake(w*0.47, h*0.545, w*0.06, h*0.04) color:pink];
+    [dark setStroke];
+    for (int side = 0; side < 2; side++) {
+        UIBezierPath *mouth = [UIBezierPath bezierPath];
+        CGFloat x0 = side == 0 ? w*0.50 : w*0.50;
+        CGFloat x1 = side == 0 ? w*0.42 : w*0.58;
+        [mouth moveToPoint:CGPointMake(x0, h*0.585)];
+        [mouth addQuadCurveToPoint:CGPointMake(x1, h*0.585)
+                      controlPoint:CGPointMake((x0+x1)/2, h*0.635)];
+        mouth.lineWidth = w * 0.028; mouth.lineCapStyle = kCGLineCapRound; [mouth stroke];
+    }
+    UIColor *whisker = [UIColor colorWithRed:0.55 green:0.42 blue:0.32 alpha:0.8];
+    for (int i = 0; i < 3; i++) {
+        CGFloat yy = h * (0.52 + i * 0.045);
+        [self qLine:CGPointMake(w*0.20,yy) b:CGPointMake(w*0.04,yy-h*0.02) width:w*0.018 color:whisker];
+        [self qLine:CGPointMake(w*0.80,yy) b:CGPointMake(w*0.96,yy-h*0.02) width:w*0.018 color:whisker];
+    }
+    // 红项圈 + 金铃铛
+    [[UIColor colorWithRed:0.92 green:0.30 blue:0.32 alpha:1] setStroke];
+    UIBezierPath *collar = [UIBezierPath bezierPath];
+    [collar moveToPoint:CGPointMake(w*0.34, h*0.74)];
+    [collar addQuadCurveToPoint:CGPointMake(w*0.66, h*0.74)
+                   controlPoint:CGPointMake(w*0.50, h*0.82)];
+    collar.lineWidth = w * 0.045; collar.lineCapStyle = kCGLineCapRound; [collar stroke];
+    [self qOval:CGRectMake(w*0.465, h*0.765, w*0.07, h*0.07)
+          color:[UIColor colorWithRed:1 green:0.80 blue:0.25 alpha:1]];
+}
+- (void)drawQShiba:(CGFloat)w h:(CGFloat)h {
+    UIColor *orange = self.expression == LCPetExprSick
+        ? [UIColor colorWithRed:0.82 green:0.78 blue:0.62 alpha:1]
+        : [UIColor colorWithRed:0.97 green:0.62 blue:0.30 alpha:1];
+    UIColor *cream = [UIColor colorWithRed:1 green:0.96 blue:0.89 alpha:1];
+    UIColor *dark = [UIColor colorWithRed:0.22 green:0.14 blue:0.10 alpha:1];
+    UIColor *pink = [UIColor colorWithRed:1 green:0.58 blue:0.64 alpha:1];
+    // 卷尾巴（右侧圆圈）
+    [orange setStroke];
+    UIBezierPath *tail = [UIBezierPath bezierPathWithOvalInRect:
+        CGRectMake(w*0.76, h*0.62, w*0.22, h*0.22)];
+    tail.lineWidth = w * 0.11; [tail stroke];
+    [self qOval:CGRectMake(w*0.83, h*0.69, w*0.08, h*0.08) color:cream];
+    // 小身体 + 肚皮 + 脚
+    [self qOval:CGRectMake(w*0.27, h*0.70, w*0.46, h*0.26) color:orange];
+    [self qOval:CGRectMake(w*0.38, h*0.75, w*0.24, h*0.18) color:cream];
+    [self qOval:CGRectMake(w*0.23, h*0.90, w*0.20, h*0.08) color:cream];
+    [self qOval:CGRectMake(w*0.57, h*0.90, w*0.20, h*0.08) color:cream];
+    // 尖耳朵（深色耳尖 + 粉内耳）
+    [self qTri:CGPointMake(w*0.13,h*0.36) b:CGPointMake(w*0.16,h*0.05) c:CGPointMake(w*0.43,h*0.21) color:orange];
+    [self qTri:CGPointMake(w*0.87,h*0.36) b:CGPointMake(w*0.84,h*0.05) c:CGPointMake(w*0.57,h*0.21) color:orange];
+    [self qTri:CGPointMake(w*0.20,h*0.30) b:CGPointMake(w*0.21,h*0.14) c:CGPointMake(w*0.36,h*0.21)
+          color:[UIColor colorWithRed:0.45 green:0.24 blue:0.16 alpha:1]];
+    [self qTri:CGPointMake(w*0.80,h*0.30) b:CGPointMake(w*0.79,h*0.14) c:CGPointMake(w*0.64,h*0.21)
+          color:[UIColor colorWithRed:0.45 green:0.24 blue:0.16 alpha:1]];
+    // 大头 + 白色脸颊/口鼻
+    [self qOval:CGRectMake(w*0.06, h*0.15, w*0.88, h*0.63) color:orange];
+    [self qOval:CGRectMake(w*0.16, h*0.42, w*0.68, h*0.36) color:cream];
+    [self qOval:CGRectMake(w*0.30, h*0.50, w*0.40, h*0.26) color:UIColor.whiteColor];
+    // 豆豆眉
+    [self qOval:CGRectMake(w*0.27, h*0.34, w*0.13, h*0.055) color:cream];
+    [self qOval:CGRectMake(w*0.60, h*0.34, w*0.13, h*0.055) color:cream];
+    [self qEyes:w h:h y:h*0.47];
+    [self qBlush:w h:h y:h*0.57];
+    // 黑鼻子 + 笑嘴 + 舌头
+    [self qOval:CGRectMake(w*0.455, h*0.545, w*0.09, h*0.06) color:dark];
+    [self qOval:CGRectMake(w*0.475, h*0.552, w*0.03, h*0.02)
+          color:[UIColor colorWithWhite:1 alpha:0.7]];
+    [dark setStroke];
+    UIBezierPath *mouth = [UIBezierPath bezierPath];
+    [mouth moveToPoint:CGPointMake(w*0.50, h*0.605)];
+    [mouth addQuadCurveToPoint:CGPointMake(w*0.40, h*0.62)
+                  controlPoint:CGPointMake(w*0.45, h*0.66)];
+    [mouth moveToPoint:CGPointMake(w*0.50, h*0.605)];
+    [mouth addQuadCurveToPoint:CGPointMake(w*0.60, h*0.62)
+                  controlPoint:CGPointMake(w*0.55, h*0.66)];
+    mouth.lineWidth = w * 0.03; mouth.lineCapStyle = kCGLineCapRound; [mouth stroke];
+    if (self.expression == LCPetExprHappy || self.expression == LCPetExprNormal ||
+        self.expression == LCPetExprHungry)
+        [self qOval:CGRectMake(w*0.465, h*0.635, w*0.07, h*0.09) color:pink];
+    // 蓝围巾
+    [[UIColor colorWithRed:0.25 green:0.55 blue:0.90 alpha:1] setStroke];
+    UIBezierPath *scarf = [UIBezierPath bezierPath];
+    [scarf moveToPoint:CGPointMake(w*0.32, h*0.74)];
+    [scarf addQuadCurveToPoint:CGPointMake(w*0.68, h*0.74)
+                  controlPoint:CGPointMake(w*0.50, h*0.83)];
+    scarf.lineWidth = w * 0.055; scarf.lineCapStyle = kCGLineCapRound; [scarf stroke];
+    [self qTri:CGPointMake(w*0.60,h*0.78) b:CGPointMake(w*0.70,h*0.78) c:CGPointMake(w*0.65,h*0.90)
+          color:[UIColor colorWithRed:0.25 green:0.55 blue:0.90 alpha:1]];
+}
+- (void)drawRect:(CGRect)rect {
+    static BOOL loggedDraw = NO;
+    if (!loggedDraw) { loggedDraw = YES; LCPetLog(@"draw-begin"); }
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    CGFloat w = rect.size.width, h = rect.size.height;
+    if (self.expression == LCPetExprEgg) {
+        CGRect egg = CGRectMake(w * 0.24, h * 0.12, w * 0.52, h * 0.72);
+        [[UIColor colorWithRed:0.98 green:0.94 blue:0.85 alpha:1] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:egg] fill];
+        UIColor *spot = @[[UIColor colorWithRed:0.98 green:0.75 blue:0.55 alpha:0.9],
+                          [UIColor colorWithRed:0.95 green:0.62 blue:0.35 alpha:0.9],
+                          [UIColor colorWithRed:0.72 green:0.52 blue:0.38 alpha:0.9],
+                          [UIColor colorWithRed:0.98 green:0.70 blue:0.78 alpha:0.9],
+                          [UIColor colorWithRed:0.55 green:0.85 blue:0.55 alpha:0.9],
+                          [UIColor colorWithRed:0.55 green:0.75 blue:0.90 alpha:0.9]][self.skin % LCPetSkinCount];
+        [spot setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.34, h*0.30, w*0.16, h*0.13)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.58, h*0.52, w*0.13, h*0.11)] fill];
+        if (self.eggTaps > 0) { // 裂纹
+            [[UIColor colorWithRed:0.45 green:0.38 blue:0.30 alpha:1] setStroke];
+            UIBezierPath *crack = [UIBezierPath bezierPath];
+            [crack moveToPoint:CGPointMake(w*0.38, h*0.30)];
+            [crack addLineToPoint:CGPointMake(w*0.48, h*0.38)];
+            [crack addLineToPoint:CGPointMake(w*0.44, h*0.46)];
+            if (self.eggTaps > 1) {
+                [crack addLineToPoint:CGPointMake(w*0.56, h*0.52)];
+                [crack addLineToPoint:CGPointMake(w*0.52, h*0.60)];
+            }
+            crack.lineWidth = 2; [crack stroke];
+        }
+        return;
+    }
+    return; // 柴犬图片分层显示，不再程序绘制其他形象
+    CGFloat sx = (CGFloat)self.weightScale;
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, w / 2, h / 2);
+    CGContextScaleCTM(ctx, sx, 1.0);
+    CGContextTranslateCTM(ctx, -w / 2, -h / 2);
+
+    // 形象参数：配色 + 耳朵/特征形状，动画与表情系统共用
+    NSInteger skin = self.skin % LCPetSkinCount;
+    NSArray *bodyColors = @[
+        [UIColor colorWithRed:0.99 green:0.85 blue:0.68 alpha:1], // 奶团猫 奶油
+        [UIColor colorWithRed:0.96 green:0.66 blue:0.38 alpha:1], // 柴犬团子 橙
+        [UIColor colorWithRed:0.72 green:0.52 blue:0.38 alpha:1], // 小熊 棕
+        [UIColor colorWithRed:0.97 green:0.93 blue:0.94 alpha:1], // 垂耳兔 白
+        [UIColor colorWithRed:0.55 green:0.85 blue:0.55 alpha:1], // 青蛙 绿
+        [UIColor colorWithRed:0.82 green:0.86 blue:0.90 alpha:1]];// 小机器人 银灰
+    NSArray *bellyColors = @[
+        [UIColor colorWithRed:1 green:0.96 blue:0.90 alpha:1],
+        [UIColor colorWithRed:1 green:0.97 blue:0.92 alpha:1],
+        [UIColor colorWithRed:0.90 green:0.78 blue:0.62 alpha:1],
+        [UIColor colorWithRed:1 green:0.98 blue:0.98 alpha:1],
+        [UIColor colorWithRed:0.92 green:0.98 blue:0.85 alpha:1],
+        [UIColor colorWithRed:0.65 green:0.78 blue:0.88 alpha:1]];
+    UIColor *body = self.expression == LCPetExprSick
+        ? [UIColor colorWithRed:0.78 green:0.86 blue:0.72 alpha:1] : bodyColors[skin];
+    UIColor *dark = [UIColor colorWithRed:0.25 green:0.18 blue:0.14 alpha:1];
+    UIColor *eyeColor = skin == LCPetSkinRobot
+        ? [UIColor colorWithRed:0.15 green:0.85 blue:0.90 alpha:1] : dark;
+    UIColor *innerEar = [UIColor colorWithRed:0.98 green:0.62 blue:0.62 alpha:1];
+
+    // 耳朵 / 头顶特征
+    [body setFill];
+    if (skin == LCPetSkinCat || skin == LCPetSkinShiba) { // 尖耳
+        for (int side = 0; side < 2; side++) {
+            CGFloat ex = side == 0 ? w * 0.20 : w * 0.80;
+            UIBezierPath *ear = [UIBezierPath bezierPath];
+            [ear moveToPoint:CGPointMake(ex - w*0.10, h*0.30)];
+            [ear addLineToPoint:CGPointMake(ex, h*0.06)];
+            [ear addLineToPoint:CGPointMake(ex + w*0.10, h*0.30)];
+            [ear closePath]; [ear fill];
+            [innerEar setFill];
+            UIBezierPath *inner = [UIBezierPath bezierPath];
+            [inner moveToPoint:CGPointMake(ex - w*0.05, h*0.27)];
+            [inner addLineToPoint:CGPointMake(ex, h*0.14)];
+            [inner addLineToPoint:CGPointMake(ex + w*0.05, h*0.27)];
+            [inner closePath]; [inner fill];
+            [body setFill];
+        }
+    } else if (skin == LCPetSkinBear) { // 圆耳
+        for (int side = 0; side < 2; side++) {
+            CGFloat ex = side == 0 ? w * 0.18 : w * 0.82;
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.11, h*0.10, w*0.22, h*0.22)] fill];
+            [innerEar setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.055, h*0.155, w*0.11, h*0.11)] fill];
+            [body setFill];
+        }
+    } else if (skin == LCPetSkinRabbit) { // 垂耳（垂在身体两侧）
+        for (int side = 0; side < 2; side++) {
+            CGFloat ex = side == 0 ? w * 0.10 : w * 0.90;
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.075, h*0.16, w*0.15, h*0.52)] fill];
+            [innerEar setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.035, h*0.24, w*0.07, h*0.36)] fill];
+            [body setFill];
+        }
+    } else if (skin == LCPetSkinFrog) { // 眼睛鼓包
+        for (int side = 0; side < 2; side++) {
+            CGFloat ex = side == 0 ? w * 0.32 : w * 0.68;
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.11, h*0.08, w*0.22, h*0.22)] fill];
+            [[UIColor whiteColor] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.085, h*0.105, w*0.17, h*0.17)] fill];
+            [body setFill];
+        }
+    } else if (skin == LCPetSkinRobot) { // 天线 + 两侧耳罩
+        [dark setStroke];
+        UIBezierPath *antenna = [UIBezierPath bezierPath];
+        [antenna moveToPoint:CGPointMake(w*0.50, h*0.20)];
+        [antenna addLineToPoint:CGPointMake(w*0.50, h*0.08)];
+        antenna.lineWidth = 3; antenna.lineCapStyle = kCGLineCapRound; [antenna stroke];
+        [[UIColor systemRedColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:
+            CGRectMake(w*0.455, h*0.02, w*0.09, h*0.09)] fill];
+        [body setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.06, h*0.38, w*0.10, h*0.20)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.84, h*0.38, w*0.10, h*0.20)] fill];
+    }
+    // 身体与肚皮、脚
+    [body setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.14, h*0.20, w*0.72, h*0.68)] fill];
+    [(UIColor *)bellyColors[skin] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.32, h*0.55, w*0.36, h*0.30)] fill];
+    [body setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.20, h*0.84, w*0.20, h*0.10)] fill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.60, h*0.84, w*0.20, h*0.10)] fill];
+    // 各形象标志特征
+    if (skin == LCPetSkinCat) { // 额头条纹
+        [[UIColor colorWithRed:0.85 green:0.60 blue:0.38 alpha:0.9] setStroke];
+        for (int i = -1; i <= 1; i++) {
+            UIBezierPath *stripe = [UIBezierPath bezierPath];
+            [stripe moveToPoint:CGPointMake(w*(0.50 + i*0.09), h*0.24)];
+            [stripe addLineToPoint:CGPointMake(w*(0.50 + i*0.09), h*0.32)];
+            stripe.lineWidth = 3; stripe.lineCapStyle = kCGLineCapRound; [stripe stroke];
+        }
+    } else if (skin == LCPetSkinShiba) { // 白口鼻 + 豆豆眉
+        [[UIColor colorWithRed:1 green:0.97 blue:0.92 alpha:1] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.34, h*0.48, w*0.32, h*0.24)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.29, h*0.32, w*0.09, h*0.05)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.62, h*0.32, w*0.09, h*0.05)] fill];
+        [dark setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.465, h*0.52, w*0.07, h*0.05)] fill];
+    } else if (skin == LCPetSkinBear) { // 浅色口鼻 + 鼻子
+        [[UIColor colorWithRed:0.90 green:0.78 blue:0.62 alpha:1] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.36, h*0.48, w*0.28, h*0.22)] fill];
+        [dark setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.46, h*0.51, w*0.08, h*0.055)] fill];
+    } else if (skin == LCPetSkinRabbit) { // 粉鼻子
+        [innerEar setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.475, h*0.52, w*0.05, h*0.04)] fill];
+    } else if (skin == LCPetSkinFrog) { // 鼻孔
+        [dark setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.44, h*0.46, w*0.03, h*0.025)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.53, h*0.46, w*0.03, h*0.025)] fill];
+    } else if (skin == LCPetSkinRobot) { // 面部屏幕 + 胸口指示灯
+        [[UIColor colorWithRed:0.13 green:0.20 blue:0.26 alpha:1] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.24, h*0.30, w*0.52, h*0.40)] fill];
+        [[UIColor systemRedColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.40, h*0.76, w*0.06, h*0.06)] fill];
+        [[UIColor systemYellowColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.47, h*0.76, w*0.06, h*0.06)] fill];
+        [[UIColor systemGreenColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.54, h*0.76, w*0.06, h*0.06)] fill];
+    }
+    if (self.expression == LCPetExprDirty) {
+        [[UIColor colorWithRed:0.45 green:0.35 blue:0.22 alpha:0.55] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.22, h*0.58, w*0.14, h*0.10)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.66, h*0.36, w*0.12, h*0.09)] fill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.55, h*0.74, w*0.15, h*0.09)] fill];
+    }
+    // 腮红
+    [[UIColor colorWithRed:0.98 green:0.55 blue:0.55 alpha:0.55] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.20, h*0.52, w*0.14, h*0.08)] fill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.66, h*0.52, w*0.14, h*0.08)] fill];
+
+    // 眼睛
+    CGFloat eyeY = skin == LCPetSkinFrog ? h * 0.19 : h * 0.44;
+    BOOL closed = self.blinking || self.expression == LCPetExprSleeping ||
+                  self.expression == LCPetExprHappy;
+    [eyeColor setStroke]; [eyeColor setFill];
+    for (int side = 0; side < 2; side++) {
+        CGFloat ex = skin == LCPetSkinFrog ? (side == 0 ? w * 0.32 : w * 0.68)
+                                            : (side == 0 ? w * 0.36 : w * 0.64);
+        if (self.expression == LCPetExprSick) { // × × 眼
+            UIBezierPath *x = [UIBezierPath bezierPath];
+            CGFloat r = w * 0.045;
+            [x moveToPoint:CGPointMake(ex-r, eyeY-r)]; [x addLineToPoint:CGPointMake(ex+r, eyeY+r)];
+            [x moveToPoint:CGPointMake(ex+r, eyeY-r)]; [x addLineToPoint:CGPointMake(ex-r, eyeY+r)];
+            x.lineWidth = 2.5; x.lineCapStyle = kCGLineCapRound; [x stroke];
+        } else if (closed) { // 眯眼弧线（开心向上弯，睡觉/眨眼向下弯）
+            UIBezierPath *arc = [UIBezierPath bezierPath];
+            CGFloat dir = self.expression == LCPetExprHappy ? -1 : 1;
+            [arc moveToPoint:CGPointMake(ex - w*0.06, eyeY)];
+            [arc addQuadCurveToPoint:CGPointMake(ex + w*0.06, eyeY)
+                        controlPoint:CGPointMake(ex, eyeY + dir * h * 0.05)];
+            arc.lineWidth = 3; arc.lineCapStyle = kCGLineCapRound; [arc stroke];
+        } else {
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.045, eyeY - h*0.055, w*0.09, h*0.11)] fill];
+            [[UIColor whiteColor] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(ex - w*0.015, eyeY - h*0.04, w*0.03, h*0.035)] fill];
+            [eyeColor setFill];
+        }
+    }
+    // 嘴
+    [eyeColor setStroke]; [eyeColor setFill];
+    CGFloat mouthY = h * 0.58;
+    UIBezierPath *mouth = [UIBezierPath bezierPath];
+    mouth.lineWidth = 2.5; mouth.lineCapStyle = kCGLineCapRound;
+    switch (self.expression) {
+        case LCPetExprHungry: // 张嘴
+            [[UIColor colorWithRed:0.55 green:0.25 blue:0.25 alpha:1] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(w*0.46, mouthY - h*0.02, w*0.08, h*0.07)] fill];
+            break;
+        case LCPetExprSad: case LCPetExprTired: // 下弯
+            [mouth moveToPoint:CGPointMake(w*0.44, mouthY + h*0.03)];
+            [mouth addQuadCurveToPoint:CGPointMake(w*0.56, mouthY + h*0.03)
+                          controlPoint:CGPointMake(w*0.50, mouthY - h*0.03)];
+            [mouth stroke]; break;
+        case LCPetExprSick: { // 波浪嘴
+            [mouth moveToPoint:CGPointMake(w*0.42, mouthY)];
+            [mouth addQuadCurveToPoint:CGPointMake(w*0.50, mouthY)
+                          controlPoint:CGPointMake(w*0.46, mouthY - h*0.03)];
+            [mouth addQuadCurveToPoint:CGPointMake(w*0.58, mouthY)
+                          controlPoint:CGPointMake(w*0.54, mouthY + h*0.03)];
+            [mouth stroke]; break;
+        }
+        case LCPetExprSleeping: // 小圆嘴
+            [[UIBezierPath bezierPathWithOvalInRect:
+                CGRectMake(w*0.475, mouthY - h*0.015, w*0.05, h*0.045)] stroke];
+            break;
+        default: // 微笑
+            [mouth moveToPoint:CGPointMake(w*0.43, mouthY - h*0.01)];
+            [mouth addQuadCurveToPoint:CGPointMake(w*0.57, mouthY - h*0.01)
+                          controlPoint:CGPointMake(w*0.50, mouthY + h*0.05)];
+            [mouth stroke]; break;
+    }
+    if (skin == LCPetSkinRabbit && self.expression != LCPetExprHungry) {
+        [[UIColor whiteColor] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:
+            CGRectMake(w*0.47, mouthY + h*0.02, w*0.06, h*0.07)] fill];
+    }
+    CGContextRestoreGState(ctx);
+}
+@end
+
+#pragma mark - 悬浮宠物（拖拽/靠边/摸摸动画/气泡/粒子）
+
+@interface LCPetOverlayView : UIView
+@property (nonatomic, strong) LCPetView *petView;
+@property (nonatomic, strong) UILabel *bubble;
+@property (nonatomic) BOOL docked;
+@property (nonatomic) BOOL dockedLeft;
+@property (nonatomic) double scale;
+- (void)showBubble:(NSString *)text seconds:(NSTimeInterval)seconds;
+- (void)spawnSymbols:(NSString *)symbol color:(UIColor *)color count:(int)count;
+- (void)playPettingAnimation;
+- (void)playActionAnimation:(LCPetAction)action;
+- (void)refreshFromState:(const LCPetState *)s;
+- (void)startIdle;
+- (void)applyScale:(double)scale;
+@end
+
+@implementation LCPetOverlayView {
+    NSTimer *_bubbleTimer, *_blinkTimer, *_hopTimer, *_peekTimer;
+    CGPoint _panStartCenter; CGPoint _panStartTranslation;
+    BOOL _dragging; NSTimeInterval _lastHeartAt; int _tapStreak;
+    NSTimeInterval _lastTapAt;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        _bubble = [[UILabel alloc] initWithFrame:CGRectMake(5, 2, 150, 46)];
+        _bubble.numberOfLines = 2;
+        _bubble.textAlignment = NSTextAlignmentCenter;
+        _bubble.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        _bubble.textColor = [UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1];
+        _bubble.backgroundColor = [UIColor colorWithWhite:1 alpha:0.92];
+        _bubble.layer.cornerRadius = 14; _bubble.clipsToBounds = YES;
+        _bubble.alpha = 0;
+        [self addSubview:_bubble];
+        _petView = [[LCPetView alloc] initWithFrame:CGRectMake(38, 56, 84, 84)];
+        _petView.backgroundColor = UIColor.clearColor;
+        [self addSubview:_petView];
+
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(onTap:)];
+        [self addGestureRecognizer:tap]; // 不等双击判定，点按立即摸摸
+        UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(onDoubleTap:)];
+        dbl.numberOfTapsRequired = 2;
+        [self addGestureRecognizer:dbl];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self action:@selector(onLongPress:)];
+        lp.minimumPressDuration = 0.45;
+        [self addGestureRecognizer:lp];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(onPan:)];
+        [self addGestureRecognizer:pan];
+    }
+    return self;
+}
+// 只拦截宠物与气泡区域，其余触摸穿透到宿主 App
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    CGRect pet = CGRectInset(self.petView.frame, -10, -10);
+    if (CGRectContainsPoint(pet, point)) return self;
+    if (self.bubble.alpha > 0.1 && CGRectContainsPoint(self.bubble.frame, point)) return self;
+    return nil;
+}
+- (void)applyScale:(double)scale {
+    scale = MAX(0.6, MIN(1.8, scale));
+    self.scale = scale;
+    CGPoint c = self.center;
+    self.frame = CGRectMake(0, 0, 160 * scale, 150 * scale);
+    if (c.x > 0 || c.y > 0) self.center = c;
+    self.bubble.frame = CGRectMake(5 * scale, 2 * scale, 150 * scale, 46 * scale);
+    self.bubble.font = [UIFont systemFontOfSize:13 * scale weight:UIFontWeightMedium];
+    self.bubble.layer.cornerRadius = 14 * scale;
+    CGFloat pet = 84 * scale;
+    self.petView.frame = CGRectMake((160 * scale - pet) / 2, 56 * scale, pet, pet);
+    [self.petView setNeedsDisplay];
+}
+- (void)startIdle {
+    [self.petView.layer removeAnimationForKey:@"breathe"];
+    CABasicAnimation *breathe = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    breathe.fromValue = @1.0; breathe.toValue = @1.035;
+    breathe.duration = 1.6; breathe.autoreverses = YES;
+    breathe.repeatCount = HUGE_VALF;
+    breathe.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [self.petView.layer addAnimation:breathe forKey:@"breathe"];
+    [_blinkTimer invalidate];
+    _blinkTimer = [NSTimer scheduledTimerWithTimeInterval:2.8 target:self
+        selector:@selector(blink) userInfo:nil repeats:YES];
+    [_hopTimer invalidate];
+    _hopTimer = [NSTimer scheduledTimerWithTimeInterval:9.0 target:self
+        selector:@selector(maybeHop) userInfo:nil repeats:YES];
+}
+- (void)blink {
+    if (self.petView.expression == LCPetExprSleeping) return;
+    self.petView.blinking = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.13 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ self.petView.blinking = NO; });
+}
+- (void)maybeHop {
+    LCPetState s = LCPetManager.shared.state;
+    if (s.sleeping || s.sick || s.stage == LCPetStageEgg) return;
+    if (s.mood < 60 || arc4random_uniform(2)) return;
+    [self hop];
+}
+- (void)hop {
+    CAKeyframeAnimation *hop = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.y"];
+    hop.values = @[@0, @-14, @0]; hop.keyTimes = @[@0, @0.45, @1];
+    hop.duration = 0.45;
+    [self.petView.layer addAnimation:hop forKey:@"hop"];
+}
+- (void)showBubble:(NSString *)text seconds:(NSTimeInterval)seconds {
+    self.bubble.text = text;
+    [UIView animateWithDuration:0.2 animations:^{ self.bubble.alpha = 1; }];
+    [_bubbleTimer invalidate];
+    _bubbleTimer = [NSTimer scheduledTimerWithTimeInterval:seconds target:self
+        selector:@selector(hideBubble) userInfo:nil repeats:NO];
+}
+- (void)hideBubble {
+    [UIView animateWithDuration:0.3 animations:^{ self.bubble.alpha = 0; }];
+}
+- (void)spawnSymbols:(NSString *)symbol color:(UIColor *)color count:(int)count {
+    for (int i = 0; i < count; i++) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 26, 26)];
+        l.text = symbol; l.textColor = color;
+        l.font = [UIFont systemFontOfSize:16 + arc4random_uniform(10)];
+        l.textAlignment = NSTextAlignmentCenter;
+        CGFloat x = (55 + arc4random_uniform(50)) * MAX(0.6, self.scale);
+        l.center = CGPointMake(x, (70 + arc4random_uniform(30)) * MAX(0.6, self.scale));
+        l.alpha = 0;
+        [self addSubview:l];
+        NSTimeInterval delay = i * 0.09;
+        [UIView animateWithDuration:0.25 delay:delay options:0
+            animations:^{ l.alpha = 1; } completion:nil];
+        [UIView animateWithDuration:1.1 delay:delay options:UIViewAnimationOptionCurveEaseOut
+            animations:^{
+                l.center = CGPointMake(l.center.x + (arc4random_uniform(41) - 20),
+                                       l.center.y - 55 - arc4random_uniform(25));
+                l.alpha = 0;
+                l.transform = CGAffineTransformMakeRotation((arc4random_uniform(41) - 20) * M_PI / 180.0);
+            } completion:^(BOOL done) { [l removeFromSuperview]; }];
+    }
+}
+- (void)squash:(CGFloat)scaleX scaleY:(CGFloat)scaleY rotation:(CGFloat)rot {
+    [UIView animateWithDuration:0.12 animations:^{
+        self.petView.transform = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(scaleX, scaleY),
+            CGAffineTransformMakeRotation(rot));
+    } completion:^(BOOL done) {
+        [UIView animateWithDuration:0.45 delay:0
+            usingSpringWithDamping:0.35 initialSpringVelocity:6 options:0
+            animations:^{ self.petView.transform = CGAffineTransformIdentity; }
+            completion:nil];
+    }];
+}
+- (void)playPettingAnimation {
+    LCPetState s = LCPetManager.shared.state;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    _tapStreak = (now - _lastTapAt < 0.8) ? _tapStreak + 1 : 1;
+    _lastTapAt = now;
+    if (s.stage == LCPetStageEgg) {
+        [self squash:1.08 scaleY:0.92 rotation:0.06];
+        return;
+    }
+    if (_tapStreak >= 6) { // 戳太快：摇头躲一下，不扣数值
+        _tapStreak = 0;
+        CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+        shake.values = @[@0, @0.14, @-0.14, @0.08, @0];
+        shake.duration = 0.4;
+        [self.petView.layer addAnimation:shake forKey:@"shake"];
+        [self.petView playHeadShake];
+        [self showBubble:@"轻一点啦～" seconds:1.6];
+        return;
+    }
+    if (s.sleeping) { // 睡觉时轻轻动，不吵醒
+        [self squash:1.03 scaleY:0.97 rotation:0.02];
+        [self spawnSymbols:@"♥" color:[UIColor systemPinkColor] count:2];
+        [self showBubble:@"Zzz…（蹭了蹭）" seconds:1.8];
+        return;
+    }
+    if (s.critical || s.sick) {
+        [self squash:1.04 scaleY:0.96 rotation:-0.03];
+        [self spawnSymbols:@"♥" color:[UIColor systemPinkColor] count:2];
+        [self showBubble:@"有点不舒服…陪陪我" seconds:2.2];
+        return;
+    }
+    [self squash:1.12 scaleY:0.88 rotation:(arc4random_uniform(2) ? 0.07 : -0.07)];
+    [self.petView playHeadShake];
+    [self spawnSymbols:@"♥" color:[UIColor systemPinkColor] count:4];
+    static NSArray *lines;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lines = @[@"嘿嘿，舒服～", @"再摸摸嘛", @"最喜欢你啦",
+                                      @"呼噜呼噜…", @"心情变好了！"]; });
+    [self showBubble:lines[arc4random_uniform((uint32_t)lines.count)] seconds:1.8];
+}
+- (void)playActionAnimation:(LCPetAction)action {
+    switch (action) {
+        case LCPetActionMeal: case LCPetActionSnack:
+            [self squash:1.06 scaleY:0.94 rotation:0];
+            [self spawnSymbols:@"●" color:[UIColor systemOrangeColor] count:5];
+            [self showBubble:action == LCPetActionMeal ? @"啊呜啊呜，好吃！" : @"甜甜的！" seconds:2];
+            break;
+        case LCPetActionPlay:
+            [self hop];
+            [self.petView playExcitedWag];
+            [self spawnSymbols:@"★" color:[UIColor systemYellowColor] count:6];
+            [self showBubble:@"再来一次！" seconds:2];
+            break;
+        case LCPetActionBath:
+            [self squash:1.08 scaleY:0.92 rotation:0.05];
+            [self spawnSymbols:@"○" color:[UIColor systemTealColor] count:8];
+            [self showBubble:@"泡泡浴，香香的～" seconds:2];
+            break;
+        case LCPetActionClean:
+            [self spawnSymbols:@"✦" color:[UIColor systemGreenColor] count:5];
+            [self showBubble:@"干净啦，谢谢！" seconds:2];
+            break;
+        case LCPetActionSleepWake: {
+            LCPetState s = LCPetManager.shared.state;
+            [self showBubble:s.sleeping ? @"晚安…Zzz" : @"睡醒啦！" seconds:2];
+            if (s.sleeping) [self spawnSymbols:@"Z" color:[UIColor systemIndigoColor] count:3];
+            break;
+        }
+        case LCPetActionMedicine:
+            [self squash:0.96 scaleY:1.04 rotation:0];
+            [self spawnSymbols:@"✚" color:[UIColor systemGreenColor] count:4];
+            [self showBubble:@"苦苦的…但好多了" seconds:2.2];
+            break;
+    }
+}
+- (void)refreshFromState:(const LCPetState *)s {
+    self.petView.skin = LCPetManager.shared.skin;
+    self.petView.eggTaps = s->eggTaps;
+    self.petView.weightScale = 0.9 + (s->weight - 10) / 110.0 * 0.35; // 10→0.9, 120→1.25
+    LCPetExpression e = LCPetExprNormal;
+    if (s->stage == LCPetStageEgg) e = LCPetExprEgg;
+    else if (s->critical || s->sick) e = LCPetExprSick;
+    else if (s->sleeping) e = LCPetExprSleeping;
+    else if (s->fullness < 25) e = LCPetExprHungry;
+    else if (s->cleanliness < 25) e = LCPetExprDirty;
+    else if (s->energy < 25) e = LCPetExprTired;
+    else if (s->mood < 30) e = LCPetExprSad;
+    else if (s->mood >= 75) e = LCPetExprHappy;
+    self.petView.expression = e;
+    [self.petView setNeedsDisplay];
+}
+#pragma mark 手势
+- (void)onTap:(UITapGestureRecognizer *)g {
+    if (self.docked) [self undock];
+    [LCPetManager.shared petTouched];
+}
+- (void)onDoubleTap:(UITapGestureRecognizer *)g {
+    [LCPetManager.shared showPanel];
+}
+- (void)onLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    UIViewController *top = LCPetTopVC();
+    if (!top) return;
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"照顾宠物"
+        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *items = @[@[@"喂正餐", @(LCPetActionMeal)], @[@"陪玩", @(LCPetActionPlay)],
+                       @[@"洗澡", @(LCPetActionBath)], @[@"睡觉 / 唤醒", @(LCPetActionSleepWake)],
+                       @[@"打开照顾面板", @(-1)]];
+    for (NSArray *item in items) {
+        NSInteger act = [item[1] integerValue];
+        [menu addAction:[UIAlertAction actionWithTitle:item[0]
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                if (act < 0) [LCPetManager.shared showPanel];
+                else [LCPetManager.shared performAction:act];
+            }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    menu.popoverPresentationController.sourceView = self.petView;
+    menu.popoverPresentationController.sourceRect = self.petView.bounds;
+    [top presentViewController:menu animated:YES completion:nil];
+}
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.superview];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        _dragging = NO; _panStartCenter = self.center; _panStartTranslation = t;
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateChanged) {
+        CGFloat dist = hypot(t.x - _panStartTranslation.x, t.y - _panStartTranslation.y);
+        if (!_dragging && dist < 10) {
+            // 抚摸：跟随滑动方向摇摆，爱心沿轨迹冒
+            CGFloat sway = MAX(-0.22, MIN(0.22, t.x / 160.0));
+            self.petView.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(1.05, 0.95),
+                CGAffineTransformMakeRotation(sway));
+            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+            if (now - _lastHeartAt > 0.28) {
+                _lastHeartAt = now;
+                [self spawnSymbols:@"♥" color:[UIColor systemPinkColor] count:1];
+            }
+            return;
+        }
+        if (!_dragging) {
+            _dragging = YES;
+            self.petView.transform = CGAffineTransformIdentity;
+            [self undock];
+            if (self.superview) [self.superview bringSubviewToFront:self];
+        }
+        // 直接跟随手指位移，不做倾斜/动画延迟，拖动更跟手
+        self.center = CGPointMake(_panStartCenter.x + t.x,
+                                  _panStartCenter.y + t.y);
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        BOOL wasDragging = _dragging;
+        _dragging = NO;
+        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.5
+            initialSpringVelocity:4 options:0
+            animations:^{ self.petView.transform = CGAffineTransformIdentity; } completion:nil];
+        if (wasDragging) [self dockIfNearEdge];
+        else [LCPetManager.shared petTouched]; // 抚摸结束结算一次
+    }
+}
+- (void)dockIfNearEdge {
+    if (!self.superview) return;
+    CGFloat w = self.superview.bounds.size.width;
+    CGFloat petCenterX = self.frame.origin.x + self.frame.size.width / 2;
+    if (petCenterX < 66 || petCenterX > w - 66) {
+        self.docked = YES; self.dockedLeft = petCenterX < w / 2;
+        CGFloat targetPetX = self.dockedLeft ? 20 : w - 20;
+        [UIView animateWithDuration:0.35 animations:^{
+            CGRect f = self.frame;
+            f.origin.x = targetPetX - self.frame.size.width / 2;
+            f.origin.y = MAX(40, MIN(f.origin.y, self.superview.bounds.size.height - 170));
+            self.frame = f; self.alpha = 0.6;
+        }];
+        [_peekTimer invalidate];
+        _peekTimer = [NSTimer scheduledTimerWithTimeInterval:6.0 target:self
+            selector:@selector(peek) userInfo:nil repeats:YES];
+    } else {
+        [UIView animateWithDuration:0.25 animations:^{
+            CGRect f = self.frame;
+            f.origin.x = MAX(-30, MIN(f.origin.x, w - 130));
+            f.origin.y = MAX(10, MIN(f.origin.y, self.superview.bounds.size.height - 160));
+            self.frame = f; self.alpha = 1;
+        }];
+    }
+}
+- (void)peek {
+    if (!self.docked || !self.superview) return;
+    CGFloat dx = self.dockedLeft ? 16 : -16;
+    [UIView animateWithDuration:0.4 animations:^{
+        self.frame = CGRectOffset(self.frame, dx, 0); self.alpha = 0.95;
+    } completion:^(BOOL done) {
+        [UIView animateWithDuration:0.4 delay:0.7 options:0 animations:^{
+            if (self.docked) {
+                self.frame = CGRectOffset(self.frame, -dx, 0); self.alpha = 0.6;
+            }
+        } completion:nil];
+    }];
+}
+- (void)undock {
+    if (!self.docked) return;
+    self.docked = NO;
+    [_peekTimer invalidate];
+    if (!self.superview) return;
+    CGFloat w = self.superview.bounds.size.width;
+    [UIView animateWithDuration:0.3 animations:^{
+        CGRect f = self.frame;
+        f.origin.x = self.dockedLeft ? 6 : w - self.frame.size.width - 6;
+        self.frame = f; self.alpha = 1;
+    }];
+}
+@end
+
+#pragma mark - 照顾面板
+
+@interface LCPetPanelVC : UIViewController
+- (void)refresh;
+@end
+
+@implementation LCPetPanelVC {
+    UILabel *_titleLabel, *_subLabel, *_needLabel, *_effectLabel;
+    NSArray<UILabel *> *_valueLabels;
+    NSArray<UIProgressView *> *_bars;
+    UIButton *_sleepButton;
+    UISwitch *_notifSwitch;
+    NSArray<UIButton *> *_skinButtons;
+    UISlider *_sizeSlider;
+    UILabel *_sizeValueLabel;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor colorWithRed:0.97 green:0.95 blue:0.92 alpha:1];
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:scroll];
+    CGFloat W = MIN(self.view.bounds.size.width, 430);
+    CGFloat x = (self.view.bounds.size.width - W) / 2 + 20;
+    CGFloat cw = W - 40;
+    CGFloat y = 24;
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    close.frame = CGRectMake(x + cw - 56, y, 56, 32);
+    [close addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
+    [scroll addSubview:close];
+
+    _titleLabel = [self labelAt:CGRectMake(x, y, cw - 60, 36) size:26 bold:YES in:scroll];
+    _titleLabel.userInteractionEnabled = YES;
+    [_titleLabel addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(rename)]];
+    y += 40;
+    _subLabel = [self labelAt:CGRectMake(x, y, cw, 22) size:14 bold:NO in:scroll];
+    _subLabel.textColor = UIColor.secondaryLabelColor;
+    y += 30;
+    _needLabel = [self labelAt:CGRectMake(x, y, cw, 26) size:16 bold:YES in:scroll];
+    _needLabel.textColor = [UIColor colorWithRed:0.75 green:0.35 blue:0.15 alpha:1];
+    y += 38;
+
+    _skinButtons = @[];
+    UILabel *sizeTitle = [self labelAt:CGRectMake(x, y, cw - 70, 24) size:16 bold:YES in:scroll];
+    sizeTitle.text = @"宠物大小";
+    _sizeValueLabel = [self labelAt:CGRectMake(x + cw - 70, y, 70, 24) size:15 bold:NO in:scroll];
+    _sizeValueLabel.textAlignment = NSTextAlignmentRight;
+    y += 30;
+    _sizeSlider = [[UISlider alloc] initWithFrame:CGRectMake(x, y, cw, 32)];
+    _sizeSlider.minimumValue = 0.6;
+    _sizeSlider.maximumValue = 1.8;
+    _sizeSlider.value = (float)LCPetManager.shared.petScale;
+    [_sizeSlider addTarget:self action:@selector(onSizeSlider:)
+        forControlEvents:UIControlEventValueChanged];
+    [_sizeSlider addTarget:self action:@selector(onSizeSliderEnd:)
+        forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+    [scroll addSubview:_sizeSlider];
+    y += 44;
+
+    NSArray *names = @[@"饱食", @"心情", @"清洁", @"精力", @"健康", @"亲密度"];
+    NSMutableArray *bars = [NSMutableArray array], *vals = [NSMutableArray array];
+    for (NSString *name in names) {
+        UILabel *n = [self labelAt:CGRectMake(x, y, 52, 22) size:15 bold:NO in:scroll];
+        n.text = name;
+        UIProgressView *bar = [[UIProgressView alloc]
+            initWithProgressViewStyle:UIProgressViewStyleDefault];
+        bar.frame = CGRectMake(x + 56, y + 7, cw - 116, 8);
+        bar.transform = CGAffineTransformMakeScale(1, 2.2);
+        bar.trackTintColor = [UIColor colorWithWhite:0.88 alpha:1];
+        [scroll addSubview:bar]; [bars addObject:bar];
+        UILabel *v = [self labelAt:CGRectMake(x + cw - 52, y, 52, 22) size:14 bold:NO in:scroll];
+        v.textAlignment = NSTextAlignmentRight;
+        [vals addObject:v];
+        y += 32;
+    }
+    _bars = bars; _valueLabels = vals;
+    y += 10;
+
+    NSArray *actions = @[@[@"🍚 正餐", @(LCPetActionMeal)], @[@"🍬 零食", @(LCPetActionSnack)],
+                         @[@"🧶 陪玩", @(LCPetActionPlay)], @[@"🫧 洗澡", @(LCPetActionBath)],
+                         @[@"🧹 清理便便", @(LCPetActionClean)], @[@"💊 吃药", @(LCPetActionMedicine)]];
+    CGFloat bw = (cw - 12) / 2;
+    for (NSUInteger i = 0; i < actions.count; i++) {
+        UIButton *b = [self actionButton:actions[i][0]
+            frame:CGRectMake(x + (i % 2) * (bw + 12), y + (i / 2) * 60, bw, 50) in:scroll];
+        b.tag = [actions[i][1] integerValue];
+        [b addTarget:self action:@selector(onAction:) forControlEvents:UIControlEventTouchUpInside];
+    }
+    y += 3 * 60 + 2;
+    _sleepButton = [self actionButton:@"🌙 睡觉" frame:CGRectMake(x, y, cw, 50) in:scroll];
+    _sleepButton.tag = LCPetActionSleepWake;
+    [_sleepButton addTarget:self action:@selector(onAction:) forControlEvents:UIControlEventTouchUpInside];
+    y += 66;
+
+    UILabel *notifTitle = [self labelAt:CGRectMake(x, y, cw - 60, 28) size:16 bold:YES in:scroll];
+    notifTitle.text = @"需求通知（本地通知）";
+    _notifSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(x + cw - 52, y, 52, 32)];
+    [_notifSwitch addTarget:self action:@selector(onNotifSwitch:)
+           forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:_notifSwitch];
+    y += 34;
+    UILabel *notifHint = [self labelAt:CGRectMake(x, y, cw, 40) size:13 bold:NO in:scroll];
+    notifHint.numberOfLines = 2;
+    notifHint.textColor = UIColor.secondaryLabelColor;
+    notifHint.text = @"饿了、脏了、困了或生病时提醒你。通知挂在 LiveContainer 名下，"
+                     @"免打扰 23:00–08:00，每天最多 3 条。";
+    y += 48;
+    UIButton *test = [self actionButton:@"发送测试通知（3 秒后）"
+        frame:CGRectMake(x, y, cw, 44) in:scroll];
+    [test addTarget:self action:@selector(onTestNotif) forControlEvents:UIControlEventTouchUpInside];
+    y += 60;
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    [reset setTitle:@"重新领养（清空存档）" forState:UIControlStateNormal];
+    [reset setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];
+    reset.frame = CGRectMake(x, y, cw, 36);
+    [reset addTarget:self action:@selector(onReset) forControlEvents:UIControlEventTouchUpInside];
+    [scroll addSubview:reset];
+    y += 60;
+    scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y);
+
+    _effectLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 80, 80)];
+    _effectLabel.font = [UIFont systemFontOfSize:52];
+    _effectLabel.textAlignment = NSTextAlignmentCenter;
+    _effectLabel.alpha = 0;
+    [self.view addSubview:_effectLabel];
+    [self refresh];
+}
+- (UILabel *)labelAt:(CGRect)f size:(CGFloat)size bold:(BOOL)bold in:(UIView *)parent {
+    UILabel *l = [[UILabel alloc] initWithFrame:f];
+    l.font = bold ? [UIFont systemFontOfSize:size weight:UIFontWeightBold]
+                  : [UIFont systemFontOfSize:size];
+    l.textColor = [UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1];
+    [parent addSubview:l];
+    return l;
+}
+- (UIButton *)actionButton:(NSString *)title frame:(CGRect)f in:(UIView *)parent {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
+    [b setTitleColor:[UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1]
+            forState:UIControlStateNormal];
+    b.backgroundColor = UIColor.whiteColor;
+    b.layer.cornerRadius = 16;
+    b.layer.shadowColor = UIColor.blackColor.CGColor;
+    b.layer.shadowOpacity = 0.06; b.layer.shadowOffset = CGSizeMake(0, 2);
+    b.frame = f;
+    [parent addSubview:b];
+    return b;
+}
+- (void)refresh {
+    LCPetManager *m = LCPetManager.shared;
+    LCPetState s = m.state;
+    _titleLabel.text = [NSString stringWithFormat:@"%@ ✎", m.petName];
+    NSString *age;
+    if (s.stage == LCPetStageEgg) age = @"还没孵化，点点蛋吧";
+    else {
+        NSTimeInterval secs = NSDate.date.timeIntervalSince1970 - s.hatchedAt;
+        if (secs < 3600) age = [NSString stringWithFormat:@"%d 分钟大", MAX(1, (int)(secs / 60))];
+        else if (secs < 86400) age = [NSString stringWithFormat:@"%.1f 小时大", secs / 3600];
+        else age = [NSString stringWithFormat:@"%.1f 天大", secs / 86400];
+    }
+    NSString *form = s.adultForm ? [NSString stringWithUTF8String:LCPetFormName(s.adultForm)] : @"";
+    _subLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · 性格「%@」· 成长 %.0f · 体重 %.0f · 便便 %d 堆",
+        [NSString stringWithUTF8String:LCPetStageName(s.stage)],
+        form.length ? [NSString stringWithFormat:@"（%@）", form] : @"",
+        age, [NSString stringWithUTF8String:LCPetPersonalityName(s.personality)],
+        s.growth, s.weight, s.messCount];
+    _needLabel.text = [m needText];
+    double vals[6] = {s.fullness, s.mood, s.cleanliness, s.energy, s.health, s.affection};
+    for (int i = 0; i < 6; i++) {
+        ((UIProgressView *)_bars[i]).progress = (float)(vals[i] / 100.0);
+        ((UIProgressView *)_bars[i]).progressTintColor = vals[i] < 25 ? UIColor.systemRedColor
+            : vals[i] < 50 ? UIColor.systemOrangeColor : UIColor.systemGreenColor;
+        ((UILabel *)_valueLabels[i]).text = [NSString stringWithFormat:@"%.0f", vals[i]];
+    }
+    [_sleepButton setTitle:s.sleeping ? @"☀️ 唤醒" : @"🌙 睡觉" forState:UIControlStateNormal];
+    _notifSwitch.on = m.notificationsEnabled;
+    _sizeSlider.value = (float)m.petScale;
+    _sizeValueLabel.text = [NSString stringWithFormat:@"%.0f%%", m.petScale * 100];
+    for (UIButton *cell in _skinButtons) {
+        BOOL selected = cell.tag == m.skin;
+        cell.layer.borderWidth = selected ? 2.5 : 0;
+        cell.layer.borderColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.35 alpha:1].CGColor;
+        cell.backgroundColor = selected
+            ? [UIColor colorWithRed:1 green:0.95 blue:0.90 alpha:1] : UIColor.whiteColor;
+    }
+}
+- (void)showEffect:(NSString *)symbol {
+    _effectLabel.text = symbol;
+    _effectLabel.center = CGPointMake(self.view.bounds.size.width / 2, 150);
+    _effectLabel.transform = CGAffineTransformMakeScale(0.5, 0.5);
+    _effectLabel.alpha = 1;
+    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.45
+        initialSpringVelocity:6 options:0 animations:^{
+            self->_effectLabel.transform = CGAffineTransformIdentity;
+            self->_effectLabel.center = CGPointMake(self->_effectLabel.center.x,
+                                                    self->_effectLabel.center.y - 36);
+        } completion:^(BOOL done) {
+            [UIView animateWithDuration:0.4 animations:^{ self->_effectLabel.alpha = 0; }];
+        }];
+}
+- (void)onSkin:(UIButton *)sender {
+    [LCPetManager.shared setSkin:sender.tag];
+    [self showEffect:@"✨"];
+    [self refresh];
+}
+- (void)onSizeSlider:(UISlider *)sender {
+    [LCPetManager.shared applyPetScale:sender.value persist:NO];
+    _sizeValueLabel.text = [NSString stringWithFormat:@"%.0f%%", sender.value * 100];
+}
+- (void)onSizeSliderEnd:(UISlider *)sender {
+    [LCPetManager.shared applyPetScale:sender.value persist:YES];
+    _sizeValueLabel.text = [NSString stringWithFormat:@"%.0f%%", sender.value * 100];
+}
+- (void)onAction:(UIButton *)sender {
+    LCPetAction action = (LCPetAction)sender.tag;
+    LCPetActionResult r = [LCPetManager.shared performAction:action];
+    static NSDictionary *effects;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ effects = @{@(LCPetActionMeal): @"🍚", @(LCPetActionSnack): @"🍬",
+        @(LCPetActionPlay): @"🧶", @(LCPetActionBath): @"🫧", @(LCPetActionClean): @"✨",
+        @(LCPetActionSleepWake): @"🌙", @(LCPetActionMedicine): @"💊"}; });
+    if (r == LCPetActionOK) [self showEffect:effects[@((NSInteger)action)]];
+    [self refresh];
+}
+- (void)rename {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"给宠物取名"
+        message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = LCPetManager.shared.petName;
+        tf.placeholder = @"名字";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            NSString *name = [((UITextField *)alert.textFields.firstObject).text
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (name.length) {
+                [LCPetManager.shared updateOffline:NO
+                    block:^(LCPetState *s, NSMutableDictionary *extra) {
+                        extra[@"petName"] = name;
+                    }];
+                LCPetManager.shared.petName = name;
+                [weakSelf refresh];
+            }
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)onNotifSwitch:(UISwitch *)sw {
+    LCPetManager *m = LCPetManager.shared;
+    if (m.isGuest) {
+        sw.on = m.notificationsEnabled;
+        [self toast:@"通知只能在 LiveContainer 本体里设置，回到主页再开哦"];
+        return;
+    }
+    m.notificationsEnabled = sw.on;
+    [m updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+        extra[@"notificationsEnabled"] = @(sw.on);
+    }];
+    if (sw.on) {
+        typeof(self) weakSelf = self;
+        [m requestNotificationAuth:^(BOOL granted) {
+            if (granted) [m scheduleNotifications];
+            else [weakSelf toast:@"通知权限未开启，可在 iOS 设置 → LiveContainer → 通知中打开"];
+        }];
+    } else {
+        [UNUserNotificationCenter.currentNotificationCenter
+            removePendingNotificationRequestsWithIdentifiers:
+                @[@"LCPet.need.hungry", @"LCPet.need.dirty",
+                  @"LCPet.need.tired", @"LCPet.need.sad", @"LCPet.need.sick"]];
+    }
+}
+- (void)onTestNotif {
+    if (LCPetManager.shared.isGuest) {
+        [self toast:@"测试通知请回 LiveContainer 主页发送"];
+        return;
+    }
+    [LCPetManager.shared sendTestNotification];
+    [self toast:@"已安排，3 秒后送达（切到后台看横幅）"];
+}
+- (void)onReset {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"重新领养？"
+        message:@"当前宠物的存档会被清空，重新从一颗蛋开始。" preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"重新开始"
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            LCPetTime now = (LCPetTime)NSDate.date.timeIntervalSince1970;
+            [LCPetManager.shared updateOffline:NO
+                block:^(LCPetState *s, NSMutableDictionary *extra) {
+                    LCPetInit(s, now, (unsigned)now);
+                    extra[@"petName"] = @"小团子";
+                }];
+            LCPetManager.shared.petName = @"小团子";
+            [weakSelf refresh];
+            [LCPetManager.shared.overlay showBubble:@"一颗新蛋出现了，点点它！" seconds:2.5];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)toast:(NSString *)text {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil
+        message:text preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)closePanel {
+    LCPetManager.shared.panelOpen = NO;
+    LCPetManager.shared.overlay.hidden = NO;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed) {
+        LCPetManager.shared.panelOpen = NO;
+        LCPetManager.shared.overlay.hidden = NO;
+    }
+}
+@end
+
+#pragma mark - 通知 delegate（只处理 LCPet.*，其余转发给宿主原 delegate）
+
+@interface LCPetNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@property (nonatomic, assign) id<UNUserNotificationCenterDelegate> original;
+@end
+@implementation LCPetNotificationDelegate
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    if ([notification.request.identifier hasPrefix:@"LCPet."]) {
+        completionHandler(UNNotificationPresentationOptionBanner |
+                          UNNotificationPresentationOptionList |
+                          UNNotificationPresentationOptionSound);
+        return;
+    }
+    id<UNUserNotificationCenterDelegate> orig = self.original;
+    if ([orig respondsToSelector:@selector(userNotificationCenter:willPresentNotification:withCompletionHandler:)])
+        [orig userNotificationCenter:center willPresentNotification:notification
+               withCompletionHandler:completionHandler];
+    else
+        completionHandler(UNNotificationPresentationOptionBanner |
+                          UNNotificationPresentationOptionList);
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))completionHandler {
+    if ([response.notification.request.identifier hasPrefix:@"LCPet."]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [LCPetManager.shared showPanel];
+        });
+        completionHandler();
+        return;
+    }
+    id<UNUserNotificationCenterDelegate> orig = self.original;
+    if ([orig respondsToSelector:@selector(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:)])
+        [orig userNotificationCenter:center didReceiveNotificationResponse:response
+               withCompletionHandler:completionHandler];
+    else completionHandler();
+}
+@end
+
+#pragma mark - Manager（存档/结算/通知调度/生命周期）
+
+@implementation LCPetManager {
+    NSTimer *_tickTimer, *_claimTimer;
+    LCPetNotificationDelegate *_notifDelegate;
+    LCPetNeed _lastNeed;
+    BOOL _started;
+}
++ (instancetype)shared {
+    static LCPetManager *m;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ m = [[LCPetManager alloc] init]; });
+    return m;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        _petName = @"小团子";
+        _notificationsEnabled = YES;
+        _petScale = 1.0;
+        _skin = LCPetSkinShiba;
+        _isGuest = LCPetIsGuestProcess();
+    }
+    return self;
+}
+
+// 锁内：读档 → 结算 → 执行 block → 原子写回。防本体/guest 双进程重复衰减。
+- (void)updateOffline:(BOOL)offline
+                block:(void (^)(LCPetState *s, NSMutableDictionary *extra))block {
+    NSString *path = LCPetSavePath();
+    if (!path.length) return;
+    NSString *lockPath = [path stringByAppendingString:@".lock"];
+    int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR, 0644);
+    if (fd >= 0) flock(fd, LOCK_EX);
+  @try {
+    // dictionaryWithContentsOfFile 返回不可变 NSDictionary，必须 mutableCopy，
+    // 否则第二次启动/定时结算时往 dict 写状态会抛异常导致宿主闪退。
+    NSMutableDictionary *dict = [[NSDictionary dictionaryWithContentsOfFile:path] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    LCPetTime now = (LCPetTime)NSDate.date.timeIntervalSince1970;
+    LCPetState s;
+    LCPetStateFromDict(&s, dict, now);
+    BOOL isNew = !dict[@"stage"];
+    if (!isNew) {
+        // 间隔超过 3 分钟视为离线结算（0.35 倍、12 小时封顶）
+        BOOL off = offline || (now - s.lastSettledAt > 180);
+        LCPetSettle(&s, now, off);
+    }
+    if (block) block(&s, dict);
+    LCPetStateToDict(&s, dict);
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+    if (data) [data writeToFile:path atomically:YES];
+    self.state = s;
+    if ([dict[@"petName"] isKindOfClass:NSString.class]) self.petName = dict[@"petName"];
+    if (dict[@"notificationsEnabled"])
+        self.notificationsEnabled = [dict[@"notificationsEnabled"] boolValue];
+    self.skin = LCPetSkinShiba; // 只保留柴犬形象
+    if (dict[@"petScale"]) self.petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
+    [self.overlay refreshFromState:&s];
+  } @catch (NSException *e) {
+    NSLog(@"[LCPet] update failed: %@ %@", e.name, e.reason);
+  } @finally {
+    if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+  }
+}
+
+- (void)start {
+    if (_started) return;
+    _started = YES;
+    LCPetLog(@"start-begin");
+    [self updateOffline:YES block:nil];
+    LCPetLog(@"save-loaded");
+    self.overlay = [[LCPetOverlayView alloc] initWithFrame:CGRectMake(0, 0, 160, 150)];
+    LCPetState initial = self.state;
+    [self.overlay refreshFromState:&initial]; // 同步已保存的形象与表情
+    [self ensureOverlay];
+    LCPetLog(@"overlay-ensured");
+    LCPetLog(@"before-idle");
+    @try { [self.overlay startIdle]; } @catch (NSException *e) { LCPetLog(@"idle-exception"); }
+    LCPetLog(@"idle-started");
+    LCPetState s = self.state;
+    if (s.stage == LCPetStageEgg)
+        [self.overlay showBubble:@"点点我，孵化吧！" seconds:3];
+    else if (s.critical)
+        [self.overlay showBubble:@"我有点撑不住…救救我" seconds:3.5];
+    else if (s.sick)
+        [self.overlay showBubble:@"有点不舒服…" seconds:3];
+    else
+        [self.overlay showBubble:[NSString stringWithFormat:@"%@ 在这里陪你", self.petName]
+                         seconds:2.5];
+
+    LCPetLog(@"bubble-shown");
+    // 不用 NSTimer/weak 捕获：用 dispatch_after 自循环（单例强捕获无循环引用问题）
+    __block void (^claimLoop)(void) = nil;
+    claimLoop = ^{
+        [self onClaimTick];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), claimLoop);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), claimLoop);
+    LCPetLog(@"claim-loop-scheduled");
+    __block void (^tickLoop)(void) = nil;
+    tickLoop = ^{
+        [self onTick];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), tickLoop);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), tickLoop);
+    LCPetLog(@"tick-loop-scheduled");
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            [self onResignActive];
+        }];
+    LCPetLog(@"resign-observer-added");
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            [self onBecomeActive];
+        }];
+    LCPetLog(@"become-observer-added");
+    LCPetLog(@"timers-observers-started");
+    LCPetLog(@"before-notif-delegate");
+    if (!self.isGuest) { // 通知只在宿主进程：装 delegate、申请权限、预排提醒
+        _notifDelegate = [[LCPetNotificationDelegate alloc] init];
+        LCPetLog(@"notif-delegate-created");
+        // 启动时不替换宿主通知 delegate（该步在真机崩溃）；本地通知仍可预排/送达，
+        // 前台横幅呈现后续再用更稳妥的方式补。
+        LCPetLog(@"notif-delegate-skipped");
+        if (self.notificationsEnabled) {
+            // 启动时不主动弹权限申请，避免干扰宿主启动；已授权才预排，
+            // 未授权时用户在照顾面板打开通知开关/点测试通知再申请。
+            typeof(self) weakSelf = self;
+            [UNUserNotificationCenter.currentNotificationCenter
+                getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+                    LCPetLog(@"notif-settings-done");
+                    if (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
+                        settings.authorizationStatus == UNAuthorizationStatusProvisional)
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [weakSelf scheduleNotifications];
+                        });
+                }];
+        }
+    }
+    LCPetLog(@"start-complete");
+}
+- (void)ensureOverlay {
+    if (!self.overlay) return;
+    UIWindow *hostWin = LCPetKeyWindow();
+    UIView *host = hostWin;
+    if (!host) {
+        if (!self.petWindow) {
+            UIWindowScene *scene = nil;
+            for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
+                if ([sc isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)sc; break; }
+            self.petWindow = scene ? [[LCPetWindow alloc] initWithWindowScene:scene]
+                                   : [[LCPetWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+            self.petWindow.windowLevel = UIWindowLevelNormal + 2000;
+            self.petWindow.backgroundColor = UIColor.clearColor;
+            UIViewController *root = [[UIViewController alloc] init];
+            root.view.backgroundColor = UIColor.clearColor;
+            self.petWindow.rootViewController = root;
+            self.petWindow.overlay = self.overlay;
+            LCPetLog(scene ? @"window-created-scene" : @"window-created-frame");
+        }
+        host = self.petWindow.rootViewController.view;
+        self.petWindow.hidden = NO;
+    }
+    CGRect b = host.bounds;
+    if (self.overlay.superview != host) {
+        if (self.overlay.frame.origin.x == 0 && self.overlay.frame.origin.y == 0)
+            [self.overlay applyScale:self.petScale];
+            self.overlay.frame = CGRectMake(MAX(0, b.size.width - 176 * self.petScale),
+                                            b.size.height * 0.55,
+                                            160 * self.petScale, 150 * self.petScale);
+        [host addSubview:self.overlay];
+        LCPetLog(hostWin ? @"overlay-attached-host" : @"overlay-attached-own-window");
+    }
+    [host bringSubviewToFront:self.overlay];
+    CGRect f = self.overlay.frame;
+    if (b.size.width > 0 && b.size.height > 0) {
+        f.origin.x = MAX(-110, MIN(f.origin.x, b.size.width - 50));
+        f.origin.y = MAX(0, MIN(f.origin.y, b.size.height - 150));
+        self.overlay.frame = f;
+    }
+    if (self.overlay.scale != self.petScale) [self.overlay applyScale:self.petScale];
+    self.overlay.alpha = MAX(self.overlay.alpha, 0.85);
+    if (!self.panelOpen) self.overlay.hidden = NO;
+}
+
+- (void)onTick {
+    [self updateOffline:NO block:nil];
+    LCPetNeed need = LCPetCurrentNeed(&_state);
+    if (need != LCPetNeedNone && need != _lastNeed && !self.panelOpen)
+        [self.overlay showBubble:[self needText] seconds:3];
+    _lastNeed = need;
+}
+- (void)onClaimTick {
+    static BOOL loggedClaim = NO;
+    if (!loggedClaim) { loggedClaim = YES; LCPetLog(@"claim-tick-first"); }
+    [self ensureOverlay];
+    if (self.isGuest) {
+        // guest 认领：写心跳，本体见新鲜心跳自动隐藏自己的宠物
+        NSDictionary *claim = @{@"ts": @(NSDate.date.timeIntervalSince1970),
+                                @"pid": @(NSProcessInfo.processInfo.processIdentifier)};
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:claim
+            format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+        [data writeToFile:LCPetClaimPath() atomically:YES];
+        if (!self.panelOpen) self.overlay.hidden = NO;
+    } else {
+        NSDictionary *claim = [NSDictionary dictionaryWithContentsOfFile:LCPetClaimPath()];
+        NSTimeInterval ts = [claim[@"ts"] doubleValue];
+        BOOL guestActive = ts > 0 && NSDate.date.timeIntervalSince1970 - ts < 2.5;
+        self.overlay.hidden = guestActive || self.panelOpen;
+    }
+}
+- (void)onResignActive {
+    [self updateOffline:NO block:nil];
+    if (self.isGuest) {
+        NSDictionary *claim = [NSDictionary dictionaryWithContentsOfFile:LCPetClaimPath()];
+        if ([claim[@"pid"] intValue] == NSProcessInfo.processInfo.processIdentifier)
+            [NSFileManager.defaultManager removeItemAtPath:LCPetClaimPath() error:NULL];
+    } else {
+        [self scheduleNotifications]; // 离开前按当前状态预排需求提醒
+    }
+}
+- (void)onBecomeActive {
+    [self updateOffline:YES block:nil];
+    [self ensureOverlay];
+    if (!self.isGuest) [self scheduleNotifications];
+    LCPetNeed need = LCPetCurrentNeed(&_state);
+    if (need != LCPetNeedNone && !self.panelOpen)
+        [self.overlay showBubble:[self needText] seconds:3];
+    _lastNeed = need;
+}
+
+- (NSString *)needText {
+    LCPetState s = self.state;
+    if (s.stage == LCPetStageEgg) return @"点点蛋，把它孵出来吧";
+    switch (LCPetCurrentNeed(&s)) {
+        case LCPetNeedCritical: return @"⚠️ 重病虚弱：吃药、喂食、清理、睡觉能救回来";
+        case LCPetNeedSick: return @"🤒 生病了，需要吃药和休息";
+        case LCPetNeedHungry: return @"🍚 肚子咕咕叫，想吃东西";
+        case LCPetNeedDirty:
+            return s.messCount > 0 ? @"🧹 有便便要清理，还想洗澡" : @"🫧 身上脏脏的，想洗澡";
+        case LCPetNeedTired: return @"🌙 好困，想睡觉";
+        case LCPetNeedSad: return @"🧶 有点无聊，陪我玩或者摸摸我";
+        default:
+            return s.sleeping ? @"💤 睡得正香" : @"✨ 状态不错，心情很好";
+    }
+}
+
+- (void)setSkin:(NSInteger)skin {
+    (void)skin; skin = LCPetSkinShiba;
+    [self updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+        extra[@"skin"] = @(skin);
+    }];
+    self.skin = skin;
+    LCPetState s = self.state;
+    [self.overlay refreshFromState:&s];
+    [self.overlay playPettingAnimation];
+    [self.overlay showBubble:[NSString stringWithFormat:@"换成%@啦！", LCPetSkinName(skin)]
+                     seconds:2];
+}
+- (void)applyPetScale:(double)scale persist:(BOOL)persist {
+    scale = MAX(0.6, MIN(1.8, scale));
+    self.petScale = scale;
+    [self.overlay applyScale:scale];
+    [self ensureOverlay];
+    if (persist) {
+        [self updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+            extra[@"petScale"] = @(scale);
+        }];
+        self.petScale = scale;
+        [self.overlay applyScale:scale];
+    }
+}
+- (void)petTouched {
+    __block BOOL hatched = NO;
+    [self updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+        LCPetTime now = (LCPetTime)NSDate.date.timeIntervalSince1970;
+        if (s->stage == LCPetStageEgg) hatched = LCPetTapEgg(s, now) == 1;
+        else LCPetPet(s, now);
+    }];
+    [self.overlay playPettingAnimation];
+    if (hatched)
+        [self.overlay showBubble:[NSString stringWithFormat:@"孵出来啦！我是%@，双击我照顾我",
+                                  self.petName] seconds:3.5];
+}
+
+- (LCPetActionResult)performAction:(NSInteger)action {
+    __block LCPetActionResult result = LCPetActionOK;
+    [self updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+        LCPetTime now = (LCPetTime)NSDate.date.timeIntervalSince1970;
+        switch ((LCPetAction)action) {
+            case LCPetActionMeal: result = LCPetFeedMeal(s, now); break;
+            case LCPetActionSnack: result = LCPetFeedSnack(s, now); break;
+            case LCPetActionPlay: result = LCPetPlay(s, now); break;
+            case LCPetActionBath: result = LCPetBath(s, now); break;
+            case LCPetActionClean: result = LCPetCleanMess(s, now); break;
+            case LCPetActionSleepWake:
+                result = s->sleeping ? LCPetWake(s, now) : LCPetSleep(s, now); break;
+            case LCPetActionMedicine: result = LCPetMedicine(s, now); break;
+        }
+    }];
+    if (result == LCPetActionOK) {
+        [self.overlay playActionAnimation:(LCPetAction)action];
+        if (!self.isGuest) [self scheduleNotifications]; // 照顾后取消旧提醒并重排
+    } else {
+        NSString *msg = nil;
+        switch (result) {
+            case LCPetActionRefusedFull: msg = @"吃饱啦，吃不下了"; break;
+            case LCPetActionRefusedSleeping: msg = @"睡着呢，先唤醒它吧"; break;
+            case LCPetActionRefusedTired: msg = @"太累了，先睡一觉"; break;
+            case LCPetActionRefusedSick: msg = @"重病中，先吃药休息"; break;
+            case LCPetActionRefusedNotSick: msg = @"没生病，不用吃药"; break;
+            case LCPetActionCooldown: msg = @"刚吃过药，等药效发挥"; break;
+            case LCPetActionNothingToClean: msg = @"没有便便，很干净"; break;
+            case LCPetActionEgg: msg = @"还没孵化，先点点蛋"; break;
+            default: break;
+        }
+        if (msg) [self.overlay showBubble:msg seconds:2.2];
+    }
+    return result;
+}
+
+- (void)showPanel {
+    if (self.panelOpen) return;
+    UIViewController *top = LCPetTopVC();
+    if (!top || top.presentedViewController) return;
+    [self updateOffline:NO block:nil];
+    self.panelOpen = YES;
+    self.overlay.hidden = YES;
+    LCPetPanelVC *panel = [[LCPetPanelVC alloc] init];
+    panel.modalPresentationStyle = UIModalPresentationPageSheet;
+    [top presentViewController:panel animated:YES completion:nil];
+}
+
+#pragma mark 通知（本地通知，非 APNs 服务器推送）
+- (void)requestNotificationAuth:(void (^)(BOOL granted))done {
+    if (self.isGuest) { if (done) done(NO); return; }
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        if (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
+            settings.authorizationStatus == UNAuthorizationStatusProvisional) {
+            if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(YES); });
+        } else if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined) {
+            [center requestAuthorizationWithOptions:
+                UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge
+                completionHandler:^(BOOL granted, NSError *error) {
+                    if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(granted); });
+                }];
+        } else {
+            if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(NO); });
+        }
+    }];
+}
+- (NSDate *)applyQuietHours:(NSDate *)date {
+    NSCalendar *cal = NSCalendar.currentCalendar;
+    NSInteger hour = [cal component:NSCalendarUnitHour fromDate:date];
+    if (hour >= 23) { // 推到次日 08:00
+        NSDate *next = [cal dateByAddingUnit:NSCalendarUnitDay value:1 toDate:date options:0];
+        return [cal dateBySettingHour:8 minute:0 second:0 ofDate:next options:0];
+    }
+    if (hour < 8)
+        return [cal dateBySettingHour:8 minute:0 second:0 ofDate:date options:0];
+    return date;
+}
+- (void)scheduleNotifications {
+    if (self.isGuest || !self.notificationsEnabled) return;
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    NSArray *ids = @[@"LCPet.need.hungry", @"LCPet.need.dirty", @"LCPet.need.tired",
+                     @"LCPet.need.sad", @"LCPet.need.sick"];
+    [center removePendingNotificationRequestsWithIdentifiers:ids];
+    LCPetState s = self.state;
+    if (s.stage == LCPetStageEgg) return;
+
+    // 按预测跌破阈值的时间排序，每天最多排 3 条
+    NSMutableArray *candidates = [NSMutableArray array];
+    struct { LCPetNeed need; NSString *ident; NSString *body; } defs[4] = {
+        {LCPetNeedHungry, @"LCPet.need.hungry", @"肚子咕咕叫了，来喂喂我吧 🍚"},
+        {LCPetNeedDirty, @"LCPet.need.dirty", @"身上脏脏的，想洗澡 🫧"},
+        {LCPetNeedTired, @"LCPet.need.tired", @"好困，想睡觉了 🌙"},
+        {LCPetNeedSad, @"LCPet.need.sad", @"有点想你，来摸摸我吧 ♥"},
+    };
+    for (int i = 0; i < 4; i++) {
+        LCPetTime secs = LCPetPredictNeedSeconds(&s, defs[i].need);
+        if (secs < 0) continue;
+        if (secs == 0) secs = 300; // 已跌破：5 分钟后提醒（照顾后会取消重排）
+        [candidates addObject:@{@"secs": @(secs), @"id": defs[i].ident, @"body": defs[i].body}];
+    }
+    if (s.sick || s.critical)
+        [candidates insertObject:@{@"secs": @300, @"id": @"LCPet.need.sick",
+            @"body": s.critical ? @"我重病虚弱，快来救救我（吃药+休息就能好）"
+                                : @"我生病了，需要吃药和休息 🤒"} atIndex:0];
+    [candidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"secs"] compare:b[@"secs"]];
+    }];
+    NSMutableDictionary *perDay = [NSMutableDictionary dictionary];
+    int scheduled = 0;
+    for (NSDictionary *c in candidates) {
+        if (scheduled >= 3) break;
+        NSDate *fire = [NSDate dateWithTimeIntervalSinceNow:[c[@"secs"] doubleValue]];
+        fire = [self applyQuietHours:fire];
+        NSString *dayKey = [NSString stringWithFormat:@"%ld",
+            (long)[NSCalendar.currentCalendar ordinalityOfUnit:NSCalendarUnitDay
+                inUnit:NSCalendarUnitEra forDate:fire]];
+        if ([perDay[dayKey] intValue] >= 3) continue;
+        perDay[dayKey] = @([perDay[dayKey] intValue] + 1);
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = self.petName;
+        content.body = c[@"body"];
+        content.sound = UNNotificationSound.defaultSound;
+        NSTimeInterval interval = MAX(60, [fire timeIntervalSinceNow]);
+        UNTimeIntervalNotificationTrigger *trigger =
+            [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:interval repeats:NO];
+        [center addNotificationRequest:
+            [UNNotificationRequest requestWithIdentifier:c[@"id"] content:content trigger:trigger]
+            withCompletionHandler:nil];
+        scheduled++;
+    }
+}
+- (void)sendTestNotification {
+    if (self.isGuest) return;
+    typeof(self) weakSelf = self;
+    [self requestNotificationAuth:^(BOOL granted) {
+        if (!granted) {
+            [weakSelf.overlay showBubble:@"通知权限未开启，去 iOS 设置里打开" seconds:2.5];
+            return;
+        }
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = weakSelf.petName;
+        content.body = @"测试通知：以后饿了、脏了、困了，我就这样提醒你 ♥";
+        content.sound = UNNotificationSound.defaultSound;
+        UNTimeIntervalNotificationTrigger *trigger =
+            [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:3 repeats:NO];
+        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:
+            [UNNotificationRequest requestWithIdentifier:@"LCPet.test"
+                                                 content:content trigger:trigger]
+            withCompletionHandler:nil];
+    }];
+}
+@end
+
+#pragma mark - 入口（延迟到前台 Active 才初始化，后台零启动）
+
+static void LCPetBootstrap(void) {
+    LCPetLog(@"bootstrap");
+    // LiveProcess 本身是 .appex，但承载真实 UI，必须允许；普通扩展才跳过。
+    if (LCPetIsExtension() && !LCPetBoolSignal(@"isLiveProcess")) {
+        LCPetLog(@"skip-extension");
+        return;
+    }
+    NSString *proc = NSProcessInfo.processInfo.processName ?: @"";
+    if (LCPetBoolSignal(@"isSideStore") || [proc containsString:@"SideStore"]) {
+        LCPetLog(@"skip-sidestore");
+        return; // 不干扰证书刷新进程
+    }
+    // 等宿主 UI 稳定后再装宠物；异常只记录，绝不拖垮 LiveContainer。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            [LCPetManager.shared start];
+        } @catch (NSException *e) {
+            NSLog(@"[LCPet] start failed: %@ %@", e.name, e.reason);
+        }
+    });
+}
+__attribute__((constructor)) static void LCPetConstructor(void) {
+    LCPetLog(@"constructor");
+    // dylib 被加载时只注册观察者：快捷指令/AppIntent 后台拉起时不装宠物、
+    // 不起定时器、不申请通知权限，等宿主真正进入前台再初始化。
+    __block id token = nil;
+    token = [NSNotificationCenter.defaultCenter
+        addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *n) {
+                    if (token) {
+                        [NSNotificationCenter.defaultCenter removeObserver:token];
+                        token = nil;
+                    }
+                    LCPetBootstrap();
+                }];
+    // 加载时已在前台，或 DidBecomeActive 已错过：2.5 秒后兜底启动（后台不启动）。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (token && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) {
+            [NSNotificationCenter.defaultCenter removeObserver:token];
+            token = nil;
+            LCPetBootstrap();
+        }
+    });
+}
