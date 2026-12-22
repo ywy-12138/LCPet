@@ -1613,7 +1613,15 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (!path.length) return;
     NSString *lockPath = [path stringByAppendingString:@".lock"];
     int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR, 0644);
-    if (fd >= 0) flock(fd, LOCK_EX);
+    BOOL locked = NO;
+    if (fd >= 0) {
+        // 绝不在主线程无限等锁：guest 进程若卡住持锁，宿主页面会冻住不能滑动。
+        for (int i = 0; i < 20 && !locked; i++) {
+            locked = flock(fd, LOCK_EX | LOCK_NB) == 0;
+            if (!locked) usleep(50000);
+        }
+        LCPetLog(locked ? @"save-locked" : @"save-lock-timeout");
+    }
   @try {
     // dictionaryWithContentsOfFile 返回不可变 NSDictionary，必须 mutableCopy，
     // 否则第二次启动/定时结算时往 dict 写状态会抛异常导致宿主闪退。
@@ -1632,7 +1640,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     LCPetStateToDict(&s, dict);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
-    if (data) [data writeToFile:path atomically:YES];
+    if (data && locked) [data writeToFile:path atomically:YES];
     self.state = s;
     if ([dict[@"petName"] isKindOfClass:NSString.class]) self.petName = dict[@"petName"];
     if (dict[@"notificationsEnabled"])
@@ -1643,7 +1651,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
   } @catch (NSException *e) {
     NSLog(@"[LCPet] update failed: %@ %@", e.name, e.reason);
   } @finally {
-    if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+    if (fd >= 0) { if (locked) flock(fd, LOCK_UN); close(fd); }
   }
 }
 
@@ -1651,9 +1659,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (_started) return;
     _started = YES;
     LCPetLog(@"start-begin");
+    self.overlay = [[LCPetOverlayView alloc] initWithFrame:CGRectMake(0, 0, 160, 150)];
+    [self ensureOverlay];
+    LCPetLog(@"overlay-first");
     [self updateOffline:YES block:nil];
     LCPetLog(@"save-loaded");
-    self.overlay = [[LCPetOverlayView alloc] initWithFrame:CGRectMake(0, 0, 160, 150)];
     LCPetState initial = self.state;
     [self.overlay refreshFromState:&initial]; // 同步已保存的形象与表情
     [self ensureOverlay];
