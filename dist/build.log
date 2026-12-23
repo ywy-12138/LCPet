@@ -1,14 +1,3 @@
-LCPet.m:69:9: warning: logical not is only applied to the left hand side of this comparison [-Wlogical-not-parentheses]
-   69 |     if (![bid rangeOfString:@"livecontainer" options:NSCaseInsensitiveSearch].location != NSNotFound) guest = YES;
-      |         ^                                                                              ~~
-LCPet.m:69:9: note: add parentheses after the '!' to evaluate the comparison first
-   69 |     if (![bid rangeOfString:@"livecontainer" options:NSCaseInsensitiveSearch].location != NSNotFound) guest = YES;
-      |         ^                                                                                           
-      |          (                                                                                          )
-LCPet.m:69:9: note: add parentheses around left hand side expression to silence this warning
-   69 |     if (![bid rangeOfString:@"livecontainer" options:NSCaseInsensitiveSearch].location != NSNotFound) guest = YES;
-      |         ^
-      |         (                                                                             )
 LCPet.m:290:53: warning: 'windows' is deprecated: first deprecated in iOS 15.0 - Use UIWindowScene.windows on a relevant window scene instead [-Wdeprecated-declarations]
   290 |     if (!win) win = UIApplication.sharedApplication.windows.firstObject;
       |                                                     ^
@@ -21,24 +10,24 @@ LCPet.m:301:57: warning: 'windows' is deprecated: first deprecated in iOS 15.0 -
 /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:109:62: note: 'windows' has been explicitly marked deprecated here
   109 | @property(nonatomic,readonly) NSArray<__kindof UIWindow *>  *windows API_DEPRECATED("Use UIWindowScene.windows on a relevant window scene instead", ios(2.0, 15.0), visionos(1.0, 1.0)) API_UNAVAILABLE(watchos);
       |                                                              ^
-LCPet.m:545:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
-  545 |                        dispatch_get_main_queue(), loop);
+LCPet.m:549:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+  549 |                        dispatch_get_main_queue(), loop);
       |                                                   ^~~~
-LCPet.m:540:5: note: block will be retained by the captured object
-  540 |     loop = ^{
+LCPet.m:544:5: note: block will be retained by the captured object
+  544 |     loop = ^{
       |     ^~~~
-LCPet.m:2156:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2156 |                        dispatch_get_main_queue(), claimLoop);
+LCPet.m:2190:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2190 |                        dispatch_get_main_queue(), claimLoop);
       |                                                   ^~~~~~~~~
-LCPet.m:2153:5: note: block will be retained by the captured object
- 2153 |     claimLoop = ^{
+LCPet.m:2187:5: note: block will be retained by the captured object
+ 2187 |     claimLoop = ^{
       |     ^~~~~~~~~
-LCPet.m:2165:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2165 |                        dispatch_get_main_queue(), tickLoop);
+LCPet.m:2199:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2199 |                        dispatch_get_main_queue(), tickLoop);
       |                                                   ^~~~~~~~
-LCPet.m:2162:5: note: block will be retained by the captured object
- 2162 |     tickLoop = ^{
+LCPet.m:2196:5: note: block will be retained by the captured object
+ 2196 |     tickLoop = ^{
       |     ^~~~~~~~
-6 warnings generated.
+5 warnings generated.
 LCPet.dylib: Mach-O 64-bit dynamically linked shared library arm64
 OK: LCPet.dylib（未签名，放入 LiveContainer Tweaks 后点击签名）
