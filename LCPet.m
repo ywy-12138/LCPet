@@ -1737,9 +1737,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             f.origin.y = MAX(40, MIN(f.origin.y, self.superview.bounds.size.height - 170));
             self.frame = f; self.alpha = 0.6;
         }];
-        [_peekTimer invalidate];
-        _peekTimer = [NSTimer scheduledTimerWithTimeInterval:6.0 target:self
-            selector:@selector(peek) userInfo:nil repeats:YES];
+        // 贴边后稳定半隐藏：不自动探头，只有点按/长按/拖动才展开
+        [_peekTimer invalidate]; _peekTimer = nil;
     } else {
         [UIView animateWithDuration:0.25 animations:^{
             CGRect f = self.frame;
@@ -1749,23 +1748,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         }];
     }
 }
-- (void)peek {
-    if (!self.docked || !self.superview) return;
-    CGFloat dx = self.dockedLeft ? 16 : -16;
-    [UIView animateWithDuration:0.4 animations:^{
-        self.frame = CGRectOffset(self.frame, dx, 0); self.alpha = 0.95;
-    } completion:^(BOOL done) {
-        [UIView animateWithDuration:0.4 delay:0.7 options:0 animations:^{
-            if (self.docked) {
-                self.frame = CGRectOffset(self.frame, -dx, 0); self.alpha = 0.6;
-            }
-        } completion:nil];
-    }];
-}
 - (void)undock {
     if (!self.docked) return;
     self.docked = NO;
-    [_peekTimer invalidate];
+    [_peekTimer invalidate]; _peekTimer = nil;
+    [self.layer removeAllAnimations]; // 清掉贴边动画残留，展开不抖
     if (!self.superview) return;
     CGFloat w = self.superview.bounds.size.width;
     [UIView animateWithDuration:0.3 animations:^{
@@ -2416,7 +2403,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         self.overlay.frame = f;
     }
     if (self.overlay.scale != self.petScale) [self.overlay applyScale:self.petScale];
-    self.overlay.alpha = MAX(self.overlay.alpha, 0.85);
+    if (!self.overlay.docked) // 贴边半隐藏 alpha=0.6，别被 0.5s 自检顶回去闪烁
+        self.overlay.alpha = MAX(self.overlay.alpha, 0.85);
     // 读档完成前保持隐藏，刷新后再由 ensure/claim 决定显示
     self.overlay.hidden = !_saveLoaded || self.panelOpen;
     if (!self.overlay.hidden) [self.overlay startIdle]; // 开关关掉后 guest 也能启动待机
