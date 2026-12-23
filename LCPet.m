@@ -1809,7 +1809,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
             [label isEqualToString:@"完成"]) *edit = YES;
     }
     @try {
-        if ([el accessibilityTraits] & UIAccessibilityTraitModal) *folder = YES;
+        if ([el respondsToSelector:@selector(accessibilityViewIsModal)] &&
+            [el accessibilityViewIsModal]) *folder = YES;
     } @catch (NSException *e) {}
     NSArray *kids = nil;
     @try { kids = [el accessibilityElements]; } @catch (NSException *e) {}
