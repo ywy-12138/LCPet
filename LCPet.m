@@ -66,7 +66,7 @@ static BOOL LCPetIsGuestProcess(void) {
     NSString *exec = NSBundle.mainBundle.executablePath ?: @"";
     NSString *bpath = NSBundle.mainBundle.bundlePath ?: @"";
     if (![proc isEqualToString:@"LiveContainer"]) guest = YES;
-    if (![bid rangeOfString:@"livecontainer" options:NSCaseInsensitiveSearch].location != NSNotFound) guest = YES;
+    if ([bid rangeOfString:@"livecontainer" options:NSCaseInsensitiveSearch].location == NSNotFound) guest = YES;
     if ([exec containsString:@"LiveProcess"] ||
         [exec containsString:@"/Applications/"] ||
         [bpath containsString:@"LiveProcess"] ||
@@ -320,6 +320,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)playExcitedWag;
 - (void)showPose:(NSString *)name seconds:(double)sec;
 - (void)startShibaIdle; // 待机自主小动作调度（20–45 秒随机一件小事）
+- (void)finishRestore; // 首次读档恢复状态：直接进尾段 loop，不播 intro
 @property (nonatomic, copy) void (^bubbleHandler)(NSString *text); // 自主动作偶尔配台词
 @end
 
@@ -339,6 +340,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSTimeInterval _animStartAt;
     double _animDuration;
     NSString *_lastPoseName; NSTimeInterval _lastPoseAt; // 防摸摸/开心重复触发同一动作
+    BOOL _restorePending; // 新进程尚未首次读档：不播任何状态动画（防 init 先播 idle）
+    BOOL _skipNextIntro;  // 恢复已持久化的 sleeping/sick：跳过 intro 直接尾段 loop
 }
 + (NSString *)assetPath:(NSString *)name {
     NSString *dir = [LCPetDir() stringByAppendingPathComponent:@"assets"];
@@ -500,6 +503,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         _fadeView.hidden = YES; _fadeView.alpha = 0;
         [self addSubview:_fadeView];
         _idlePose = @"sit";
+        _restorePending = YES; // 等首次 refreshFromState 恢复存档状态后再播
         [self updateShibaLayers];
     }
     return self;
@@ -682,6 +686,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         default: return _idlePose ?: @"sit";
     }
 }
+- (void)finishRestore {
+    if (!_restorePending) return;
+    _restorePending = NO;
+    _skipNextIntro = YES; // 存档里已睡着/生病是恢复，不是新变化，不重播打哈欠/趴下
+}
 // 状态动画：intro 只播一次，之后只循环尾段（睡觉不再反复打哈欠趴下）。
 // dirty 不借 sick 动画（脏≠病），走静态 sad；tired 未睡不躺下，走 idle。
 - (NSString *)desiredStateKey {
@@ -695,6 +704,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
 }
 - (void)updateShibaLayers {
+    if (_restorePending) return; // 首次读档前不播，避免先 idle 再切 sleeping 重播 intro
+    BOOL skipIntro = _skipNextIntro; _skipNextIntro = NO; // 只对恢复后的第一个状态生效
     BOOL show = [self isShibaImage];
     _poseView.hidden = !show;
     if (!show) { [self stopAnim]; return; }
@@ -709,20 +720,28 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     __strong LCPetView *strongSelf = self;
     BOOL ok = NO;
     if ([key isEqualToString:@"sleep"]) {
-        // 打哈欠趴下（前 60%）一次 → 尾段呼吸慢速往返循环；唤醒时 key 变 idle 自动切回
+        if (skipIntro) { // 进程首次加载、存档已睡着：直接尾段呼吸 loop，不打哈欠
+            ok = [self playAnim:@"sleep" from:0.6 to:1 fps:4 loop:YES pingPong:YES then:nil];
+        } else {
+        // 本次会话新入睡：打哈欠趴下（前 60%）一次 → 尾段呼吸慢速往返循环
         ok = [self playAnim:@"sleep" from:0 to:0.6 fps:8 loop:NO pingPong:NO then:^{
             if (![[strongSelf desiredStateKey] isEqualToString:@"sleep"]) {
                 strongSelf->_stateKey = nil; [strongSelf updateShibaLayers]; return;
             }
             [strongSelf playAnim:@"sleep" from:0.6 to:1 fps:4 loop:YES pingPong:YES then:nil];
         }];
+        }
     } else if ([key isEqualToString:@"sick"]) {
+        if (skipIntro) { // 恢复已生病状态：直接尾段弱动 loop，不重播趴下
+            ok = [self playAnim:@"sick" from:0.55 to:1 fps:4 loop:YES pingPong:YES then:nil];
+        } else {
         ok = [self playAnim:@"sick" from:0 to:0.55 fps:6 loop:NO pingPong:NO then:^{
             if (![[strongSelf desiredStateKey] isEqualToString:@"sick"]) {
                 strongSelf->_stateKey = nil; [strongSelf updateShibaLayers]; return;
             }
             [strongSelf playAnim:@"sick" from:0.55 to:1 fps:4 loop:YES pingPong:YES then:nil];
         }];
+        }
     } else if ([key isEqualToString:@"idle"]) {
         ok = [self playAnim:@"idle" from:0 to:1 fps:8 loop:YES pingPong:YES then:nil];
     }
@@ -741,7 +760,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)playExcitedWag { [self showPose:@"jump" seconds:1.2]; }
 - (void)setExpression:(LCPetExpression)e {
     if (e == _expression) { [self updateShibaLayers]; return; } // refresh 同状态不重播
-    BOOL becameHappy = e == LCPetExprHappy && _expression != LCPetExprHappy;
+    BOOL restoring = _skipNextIntro; // 恢复状态不算新开心，不挥爪迎接
+    BOOL becameHappy = !restoring && e == LCPetExprHappy && _expression != LCPetExprHappy;
     _expression = e; [self updateShibaLayers]; [self setNeedsDisplay];
     if (becameHappy) [self showPose:@"wave" seconds:1.6]; // 开心挥爪一遍回 idle
 }
@@ -1438,13 +1458,15 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     self.petView.weightScale = 0.9 + (s->weight - 10) / 110.0 * 0.35; // 10→0.9, 120→1.25
     LCPetExpression e = LCPetExprNormal;
     if (s->stage == LCPetStageEgg) e = LCPetExprEgg;
-    else if (s->critical || s->sick) e = LCPetExprSick;
-    else if (s->sleeping) e = LCPetExprSleeping;
+    else if (s->critical) e = LCPetExprSick; // 重病优先于睡姿，要让用户看见需救治
+    else if (s->sleeping) e = LCPetExprSleeping; // 睡着优先睡姿，普通生病不盖过睡眠
+    else if (s->sick) e = LCPetExprSick;
     else if (s->fullness < 25) e = LCPetExprHungry;
     else if (s->cleanliness < 25) e = LCPetExprDirty;
     else if (s->energy < 25) e = LCPetExprTired;
     else if (s->mood < 30) e = LCPetExprSad;
     else if (s->mood >= 75) e = LCPetExprHappy;
+    [self.petView finishRestore]; // 紧贴 expression 前：恢复的 sleeping/sick 跳 intro
     self.petView.expression = e;
     [self.petView setNeedsDisplay];
 }
@@ -2141,11 +2163,23 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [self.overlay showBubble:@"点点我，孵化吧！" seconds:3];
     else if (s.critical)
         [self.overlay showBubble:@"我有点撑不住…救救我" seconds:3.5];
+    else if (s.sleeping) { /* 睡着不弹气泡、不吵醒，继续睡 */ }
     else if (s.sick)
         [self.overlay showBubble:@"有点不舒服…" seconds:3];
-    else
-        [self.overlay showBubble:[NSString stringWithFormat:@"%@ 在这里陪你", self.petName]
-                         seconds:2.5];
+    else {
+        // “在这里陪你”只在真正新启动时打招呼，6 小时内重复进 LC 不再弹，
+        // 免得每次进去都像宠物重新出现。
+        NSString *greetPath = [LCPetDir() stringByAppendingPathComponent:@"last-greet.txt"];
+        double last = [NSString stringWithContentsOfFile:greetPath
+            encoding:NSUTF8StringEncoding error:NULL].doubleValue;
+        double now = NSDate.date.timeIntervalSince1970;
+        if (now - last > 6 * 3600) {
+            [[NSString stringWithFormat:@"%f", now] writeToFile:greetPath
+                atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            [self.overlay showBubble:[NSString stringWithFormat:@"%@ 在这里陪你", self.petName]
+                             seconds:2.5];
+        }
+    }
 
     LCPetLog(@"bubble-shown");
     // 不用 NSTimer/weak 捕获：用 dispatch_after 自循环（单例强捕获无循环引用问题）
@@ -2261,7 +2295,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)onTick {
     [self updateOffline:NO block:nil];
     LCPetNeed need = LCPetCurrentNeed(&_state);
-    if (need != LCPetNeedNone && need != _lastNeed && !self.panelOpen)
+    if (need != LCPetNeedNone && need != _lastNeed && !self.panelOpen &&
+        !(_state.sleeping && !_state.critical)) // 睡着不弹需求气泡（重病除外）
         [self.overlay showBubble:[self needText] seconds:3];
     _lastNeed = need;
 }
@@ -2317,7 +2352,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [self ensureOverlay];
     if (!self.isGuest) [self scheduleNotifications];
     LCPetNeed need = LCPetCurrentNeed(&_state);
-    if (need != LCPetNeedNone && !self.panelOpen)
+    if (need != LCPetNeedNone && !self.panelOpen &&
+        !(_state.sleeping && !_state.critical)) // 回前台睡着继续睡，不弹气泡
         [self.overlay showBubble:[self needText] seconds:3];
     _lastNeed = need;
 }
