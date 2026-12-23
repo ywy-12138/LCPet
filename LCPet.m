@@ -33,9 +33,10 @@ static BOOL LCPetBoolSignal(NSString *name) {
     return NO;
 }
 static BOOL LCPetIsGuestProcess(void) {
-    static int cached = -1; // 进程身份不会变，缓存避免日志/每秒判定反复跑
-    if (cached >= 0) return cached == 1;
+    // 绝不缓存：constructor/早期调用时 LC 还没设 guest 信号，缓存会把
+    // guest 锁死误判成本体（仅桌面不生效根因之一）。每秒 claim 重判。
     BOOL guest = NO;
+    if (LCPetBoolSignal(@"isLiveProcess")) guest = YES; // LCUC 关键信号：LiveProcess 承载 guest
     @try {
         for (NSString *name in @[@"guestAppInfo", @"lcGuestAppId"]) {
             SEL sel = NSSelectorFromString(name);
@@ -71,7 +72,6 @@ static BOOL LCPetIsGuestProcess(void) {
         [exec containsString:@"/Applications/"] ||
         [bpath containsString:@"LiveProcess"] ||
         [bpath containsString:@".appex"]) guest = YES;
-    cached = guest ? 1 : 0;
     return guest;
 }
 static BOOL LCPetIsExtension(void) {
@@ -122,15 +122,17 @@ static void LCPetLog(NSString *stage) {
 }
 
 // 真机定位仅桌面不生效：把判定输入全打出来
+static UIViewController *LCPetTopVC(void);
 static void LCPetLogIdentity(BOOL desktopOnly) {
     const char *home = getenv("HOME"), *lcHome = getenv("LC_HOME_PATH");
     LCPetLog([NSString stringWithFormat:
-        @"start-identity process=%@ bundleId=%@ home=%s lcHome=%s exec=%@ isGuest=%d desktopOnly=%d",
+        @"start-identity process=%@ bundleId=%@ home=%s lcHome=%s exec=%@ isGuest=%d desktopOnly=%d isLiveProcess=%d rootVC=%@",
         NSProcessInfo.processInfo.processName ?: @"?",
         NSBundle.mainBundle.bundleIdentifier ?: @"?",
         home ?: "(null)", lcHome ?: "(null)",
         NSBundle.mainBundle.executablePath ?: @"?",
-        LCPetIsGuestProcess(), desktopOnly]);
+        LCPetIsGuestProcess(), desktopOnly, LCPetBoolSignal(@"isLiveProcess"),
+        NSStringFromClass(LCPetTopVC().class) ?: @"?"]);
 }
 
 #pragma mark - 存档序列化
@@ -650,6 +652,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         // 已在生病状态循环就别重播趴下段；否则只播尾段弱动
         if ([_stateKey isEqualToString:@"sick"]) return;
         if ([self playAnim:@"sick" from:0.55 to:1 fps:4 loop:NO pingPong:YES then:nil]) return;
+    } else if ([name isEqualToString:@"frisbee"] &&
+               [self playAnim:@"frisbee" from:0 to:1 fps:8 loop:NO pingPong:NO then:nil]) {
+        return; // 陪玩飞盘帧 anim_frisbee_*，缺失回退 wave 完整段
     } else {
         NSDictionary *animForPose = @{
             @"wave": @"wave", @"jump": @"wave", @"bark": @"wave", @"frisbee": @"wave",
@@ -705,7 +710,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (void)updateShibaLayers {
     if (_restorePending) return; // 首次读档前不播，避免先 idle 再切 sleeping 重播 intro
-    BOOL skipIntro = _skipNextIntro; _skipNextIntro = NO; // 只对恢复后的第一个状态生效
+    NSString *key0 = [self desiredStateKey];
+    BOOL skipIntro = _skipNextIntro &&
+        ([key0 isEqualToString:@"sleep"] || [key0 isEqualToString:@"sick"]);
+    if (skipIntro) _skipNextIntro = NO; // peek/idle 刷新不消耗恢复标记
     BOOL show = [self isShibaImage];
     _poseView.hidden = !show;
     if (!show) { [self stopAnim]; return; }
@@ -721,14 +729,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     BOOL ok = NO;
     if ([key isEqualToString:@"sleep"]) {
         if (skipIntro) { // 进程首次加载、存档已睡着：直接尾段呼吸 loop，不打哈欠
-            ok = [self playAnim:@"sleep" from:0.6 to:1 fps:4 loop:YES pingPong:YES then:nil];
+            ok = [self playAnim:@"sleep" from:0.82 to:1 fps:4 loop:YES pingPong:YES then:nil]; // 尾段呼吸，0.6 仍含趴下动作
         } else {
         // 本次会话新入睡：打哈欠趴下（前 60%）一次 → 尾段呼吸慢速往返循环
-        ok = [self playAnim:@"sleep" from:0 to:0.6 fps:8 loop:NO pingPong:NO then:^{
+        ok = [self playAnim:@"sleep" from:0 to:0.82 fps:8 loop:NO pingPong:NO then:^{
             if (![[strongSelf desiredStateKey] isEqualToString:@"sleep"]) {
                 strongSelf->_stateKey = nil; [strongSelf updateShibaLayers]; return;
             }
-            [strongSelf playAnim:@"sleep" from:0.6 to:1 fps:4 loop:YES pingPong:YES then:nil];
+            [strongSelf playAnim:@"sleep" from:0.82 to:1 fps:4 loop:YES pingPong:YES then:nil];
         }];
         }
     } else if ([key isEqualToString:@"sick"]) {
@@ -1487,58 +1495,73 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (self.docked) [self undock];
     [self showRadialMenu];
 }
-// 环形照顾菜单：8 个按钮围着宠物一圈，点空白收起，靠边自动挪圆心不出屏。
+// 扇形照顾菜单：无背景遮罩，SF Symbols 毛玻璃圆按钮+小标签；
+// 宠物在右半屏朝左展开、左半屏朝右，上下贴边时扇面竖直夹取。
 - (void)showRadialMenu {
     UIView *host = self.superview;
     if (!host) return;
     [self hideRadialMenu];
     UIView *backdrop = [[UIView alloc] initWithFrame:host.bounds];
-    backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
+    backdrop.backgroundColor = UIColor.clearColor; // 无背景，仅收点击
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(onRadialBackdropTap:)];
     [backdrop addGestureRecognizer:tap];
     [host addSubview:backdrop];
     self.radialView = backdrop;
-    // 宠物中心（host 坐标），圆心夹到屏幕内：半径+按钮半宽不超边
-    CGFloat btn = 58, radius = 96;
-    CGFloat margin = radius + btn / 2 + 8;
-    if (host.bounds.size.width < margin * 2)
-        radius = MAX(64, host.bounds.size.width / 2 - btn / 2 - 8);
-    margin = radius + btn / 2 + 8;
     CGPoint c = CGPointMake(self.frame.origin.x + self.petView.center.x,
                             self.frame.origin.y + self.petView.center.y);
-    c.x = MAX(margin, MIN(c.x, host.bounds.size.width - margin));
-    c.y = MAX(margin, MIN(c.y, host.bounds.size.height - margin));
+    BOOL rightSide = c.x > host.bounds.size.width / 2;
+    // 扇面中心角：右半屏朝左(pi)，左半屏朝右(0)；贴上下边时向内偏
+    double center = rightSide ? M_PI : 0;
+    if (c.y < 170) center += rightSide ? -0.5 : 0.5;
+    if (c.y > host.bounds.size.height - 170) center += rightSide ? 0.5 : -0.5;
+    double spread = M_PI * 0.95; // 约171度扇面，8个图标
+    CGFloat btn = 52, radius = 92;
     NSArray *items = @[
-        @[@"🍚\n喂食", @(LCPetActionMeal)], @[@"🍪\n零食", @(LCPetActionSnack)],
-        @[@"🧶\n陪玩", @(LCPetActionPlay)], @[@"🫧\n洗澡", @(LCPetActionBath)],
-        @[@"🧹\n清理", @(LCPetActionClean)], @[@"🌙\n睡觉", @(LCPetActionSleepWake)],
-        @[@"💊\n吃药", @(LCPetActionMedicine)], @[@"⚙️\n设置", @(-1)]];
+        @[@"fork.knife", @"喂食", @(LCPetActionMeal)],
+        @[@"birthday.cake", @"零食", @(LCPetActionSnack)],
+        @[@"circle.dotted", @"陪玩", @(LCPetActionPlay)],
+        @[@"bathtub", @"洗澡", @(LCPetActionBath)],
+        @[@"trash", @"清理", @(LCPetActionClean)],
+        @[@"moon.zzz", @"睡觉", @(LCPetActionSleepWake)],
+        @[@"cross.case", @"吃药", @(LCPetActionMedicine)],
+        @[@"gearshape", @"设置", @(-1)]];
     for (NSUInteger i = 0; i < items.count; i++) {
-        double ang = -M_PI / 2 + i * (2 * M_PI / items.count);
+        double ang = center - spread / 2 + spread * i / (items.count - 1);
         CGPoint target = CGPointMake(c.x + radius * cos(ang), c.y + radius * sin(ang));
+        target.x = MAX(btn/2+4, MIN(target.x, host.bounds.size.width - btn/2 - 4));
+        target.y = MAX(btn/2+4, MIN(target.y, host.bounds.size.height - btn/2 - 4));
+        UIVisualEffectView *glass = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        glass.frame = CGRectMake(0, 0, btn, btn);
+        glass.center = c;
+        glass.layer.cornerRadius = btn / 2;
+        glass.clipsToBounds = YES;
+        glass.layer.borderWidth = 0.5;
+        glass.layer.borderColor = ((UIColor *)[UIColor colorWithWhite:1 alpha:0.5]).CGColor;
         UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-        b.frame = CGRectMake(0, 0, btn, btn);
-        b.center = c; // 从宠物中心弹出
-        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.96];
-        b.layer.cornerRadius = btn / 2;
-        b.layer.shadowColor = [UIColor blackColor].CGColor;
-        b.layer.shadowOpacity = 0.25; b.layer.shadowOffset = CGSizeMake(0, 2);
-        [b setTitle:items[i][0] forState:UIControlStateNormal];
-        [b setTitleColor:[UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1]
-                forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        b.titleLabel.numberOfLines = 2;
-        b.titleLabel.textAlignment = NSTextAlignmentCenter;
-        b.tag = [items[i][1] integerValue];
+        b.frame = glass.bounds;
+        UIImage *icon = [UIImage systemImageNamed:items[i][0]];
+        if (icon) [b setImage:icon forState:UIControlStateNormal];
+        else [b setTitle:@"🐾" forState:UIControlStateNormal];
+        b.tintColor = [UIColor labelColor];
+        b.tag = [items[i][2] integerValue];
         [b addTarget:self action:@selector(onRadialButton:)
             forControlEvents:UIControlEventTouchUpInside];
-        b.alpha = 0; b.transform = CGAffineTransformMakeScale(0.3, 0.3);
-        [backdrop addSubview:b];
+        [glass.contentView addSubview:b];
+        UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(-6, btn - 14, btn + 12, 12)];
+        lab.text = items[i][1];
+        lab.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium];
+        lab.textAlignment = NSTextAlignmentCenter;
+        lab.textColor = [UIColor labelColor];
+        [glass.contentView addSubview:lab];
+        glass.alpha = 0;
+        glass.transform = CGAffineTransformMakeScale(0.3, 0.3);
+        [backdrop addSubview:glass];
         [UIView animateWithDuration:0.35 delay:i * 0.03
-            usingSpringWithDamping:0.6 initialSpringVelocity:6 options:0
-            animations:^{ b.center = target; b.alpha = 1;
-                          b.transform = CGAffineTransformIdentity; }
+            usingSpringWithDamping:0.65 initialSpringVelocity:6 options:0
+            animations:^{ glass.center = target; glass.alpha = 1;
+                          glass.transform = CGAffineTransformIdentity; }
             completion:nil];
     }
 }
@@ -2055,6 +2078,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     dispatch_once(&once, ^{ m = [[LCPetManager alloc] init]; });
     return m;
 }
+- (BOOL)isGuest { return LCPetIsGuestProcess(); } // 动态重判，信号晚到也能纠正
 - (instancetype)init {
     if ((self = [super init])) {
         _petName = @"小团子";
