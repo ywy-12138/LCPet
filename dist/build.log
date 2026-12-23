@@ -10,23 +10,23 @@ LCPet.m:304:57: warning: 'windows' is deprecated: first deprecated in iOS 15.0 -
 /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:109:62: note: 'windows' has been explicitly marked deprecated here
   109 | @property(nonatomic,readonly) NSArray<__kindof UIWindow *>  *windows API_DEPRECATED("Use UIWindowScene.windows on a relevant window scene instead", ios(2.0, 15.0), visionos(1.0, 1.0)) API_UNAVAILABLE(watchos);
       |                                                              ^
-LCPet.m:622:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
-  622 |                        dispatch_get_main_queue(), loop);
+LCPet.m:654:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+  654 |                        dispatch_get_main_queue(), loop);
       |                                                   ^~~~
-LCPet.m:617:5: note: block will be retained by the captured object
-  617 |     loop = ^{
+LCPet.m:649:5: note: block will be retained by the captured object
+  649 |     loop = ^{
       |     ^~~~
-LCPet.m:2288:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2288 |                        dispatch_get_main_queue(), claimLoop);
+LCPet.m:2320:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2320 |                        dispatch_get_main_queue(), claimLoop);
       |                                                   ^~~~~~~~~
-LCPet.m:2285:5: note: block will be retained by the captured object
- 2285 |     claimLoop = ^{
+LCPet.m:2317:5: note: block will be retained by the captured object
+ 2317 |     claimLoop = ^{
       |     ^~~~~~~~~
-LCPet.m:2297:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2297 |                        dispatch_get_main_queue(), tickLoop);
+LCPet.m:2329:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2329 |                        dispatch_get_main_queue(), tickLoop);
       |                                                   ^~~~~~~~
-LCPet.m:2294:5: note: block will be retained by the captured object
- 2294 |     tickLoop = ^{
+LCPet.m:2326:5: note: block will be retained by the captured object
+ 2326 |     tickLoop = ^{
       |     ^~~~~~~~
 5 warnings generated.
 LCPet.dylib: Mach-O 64-bit dynamically linked shared library arm64
