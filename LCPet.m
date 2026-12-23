@@ -12,6 +12,10 @@
 #include <math.h>
 #include <stdio.h>
 #include "LCPetEngine.h"
+static NSInteger LCPetHourNow(void) {
+    return [NSCalendar.currentCalendar component:NSCalendarUnitHour fromDate:NSDate.date];
+}
+static BOOL LCPetIsNight(void) { NSInteger h = LCPetHourNow(); return h >= 23 || h < 6; }
 // 柴犬三层图外置在 Documents/LCPet/assets/（学 LCUpdateChecker：图片不内嵌 dylib，
  // 缺失/解码失败自动回退程序绘制形象，绝不因图片闪退）
 static double LCPetShibaBaseFrame[4] = {0.01920, 0.00000, 0.96000, 1.00000};
@@ -413,6 +417,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)showPose:(NSString *)name seconds:(double)sec;
 - (void)startShibaIdle; // 待机自主小动作调度（20–45 秒随机一件小事）
 - (void)finishRestore; // 首次读档恢复状态：直接进尾段 loop，不播 intro
+- (BOOL)playWalkFacingLeft:(BOOL)left; // 漫步：anim_walk 循环，缺失 stand+位移兜底
+- (void)endWalkAndSit; // 漫步结束/被打断：恢复朝向，回 idle 坐好
+@property (nonatomic, readonly) BOOL isIdleState;
 @property (nonatomic, copy) void (^bubbleHandler)(NSString *text); // 自主动作偶尔配台词
 @end
 
@@ -568,6 +575,25 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (BOOL)playAnim:(NSString *)name loop:(BOOL)loop {
     return [self playAnim:name from:0 to:1 fps:8 loop:loop pingPong:loop then:nil];
 }
+- (BOOL)isIdleState { return [_stateKey isEqualToString:@"idle"]; }
+- (BOOL)playWalkFacingLeft:(BOOL)left {
+    // 朝左水平翻转帧图层（不碰 petView.transform，拖动/呼吸互不打架）
+    CGAffineTransform flip = left ? CGAffineTransformMakeScale(-1, 1)
+                                  : CGAffineTransformIdentity;
+    _poseView.transform = flip; _fadeView.transform = flip;
+    _poseUntil = NSDate.date.timeIntervalSince1970 + 30; // 漫步期间不被状态刷新打断
+    if ([self playAnim:@"walk" from:0 to:1 fps:10 loop:YES pingPong:NO then:nil])
+        return YES;
+    // 素材未到：stand 帧往返 + overlay 位移，看起来像小步挪过去
+    return [self playAnim:@"stand" from:0 to:1 fps:10 loop:YES pingPong:YES then:nil];
+}
+- (void)endWalkAndSit {
+    _poseView.transform = CGAffineTransformIdentity;
+    _fadeView.transform = CGAffineTransformIdentity;
+    _poseUntil = 0;
+    _stateKey = nil;
+    [self updateShibaLayers]; // 回 idle 坐好
+}
 - (void)stopAnim {
     _animGen++; // 作废待执行的完成回调
     [_link invalidate]; _link = nil; _animThen = nil;
@@ -648,9 +674,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     __block void (^loop)(void) = nil;
     loop = ^{
         [strongSelf maybeIdleAct];
-        // 20–45 秒随机间隔自己找点事做，别傻坐着，也别像定时表演
+        // 白天 20–45 秒一件小事；夜里（23–6 点）45–90 秒，安静些
+        double gap = LCPetIsNight() ? 45 + arc4random_uniform(46)
+                                    : 20 + arc4random_uniform(26);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                       (int64_t)((20 + arc4random_uniform(26)) * NSEC_PER_SEC)),
+                       (int64_t)(gap * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), loop);
     };
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -671,13 +699,16 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     BOOL happy = self.expression == LCPetExprHappy;
     // 加权随机：心情好多挥爪/跳，心情一般多张望/哈欠；同一动作不连着来两次
-    NSArray *acts = @[@"stand", @"wave", @"bark", @"jump", @"look", @"yawn"];
-    int weights[6] = {3, happy ? 4 : 2, happy ? 3 : 2, happy ? 4 : 1,
-                      happy ? 2 : 4, happy ? 1 : 3};
+    BOOL night = LCPetIsNight();
+    if (night && arc4random_uniform(2)) return; // 夜里少演，偶尔才动一下
+    NSArray *acts = @[@"stand", @"wave", @"bark", @"jump", @"look", @"yawn", @"play"];
+    // play=挠痒/喷嚏/翻肚皮（anim_play_*，素材未到自动跳过）；夜里哈欠权重翻倍
+    int weights[7] = {3, happy ? 4 : 2, happy ? 3 : 2, happy ? 4 : 1,
+                      happy ? 2 : 4, (happy ? 1 : 3) * (night ? 3 : 1), 3};
     int total = 0;
-    for (int i = 0; i < 6; i++) if (![acts[i] isEqualToString:_lastIdleAct]) total += weights[i];
+    for (int i = 0; i < 7; i++) if (![acts[i] isEqualToString:_lastIdleAct]) total += weights[i];
     int roll = (int)arc4random_uniform((uint32_t)total), pick = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         if ([acts[i] isEqualToString:_lastIdleAct]) continue;
         if (roll < weights[i]) { pick = i; break; }
         roll -= weights[i];
@@ -705,6 +736,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         // idle 中段慢速往返，像转头张望
         ok = [self playAnim:@"idle" from:0.35 to:0.6 fps:6 loop:NO pingPong:YES then:nil];
         line = @"嗯？那边有什么？";
+    } else if ([act isEqualToString:@"play"]) {
+        ok = [self playAnim:@"play" from:0 to:1 fps:12 loop:NO pingPong:NO then:nil];
+        line = @"嘿嘿，自己玩会儿~"; lineChance = 20;
+        if (!ok) { _lastIdleAct = act; return; } // 素材未到跳过，不走静态图
     } else { // yawn：sleep 前段哈欠部分往返播，不趴下睡着
         ok = [self playAnim:@"sleep" from:0 to:0.22 fps:7 loop:NO pingPong:YES then:nil];
         line = @"伸个懒腰~"; lineChance = 40;
@@ -1343,6 +1378,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSTimer *_bubbleTimer, *_blinkTimer, *_hopTimer, *_peekTimer;
     CGPoint _panStartCenter; CGPoint _panStartTranslation;
     BOOL _dragging; NSTimeInterval _lastHeartAt; int _tapStreak;
+    BOOL _walking; BOOL _walkScheduled;
     NSTimeInterval _lastTapAt;
     BOOL _idleStarted;
 }
@@ -1422,6 +1458,87 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [weakSelf showBubble:text seconds:1.8];
     };
     [self.petView startShibaIdle];
+    [self scheduleWalk];
+    [self checkDaypartGreeting];
+}
+// 作息气泡：早上 7–9 点首次出现打招呼；23 点后困意提醒。各每天一次，不强制睡觉。
+- (void)checkDaypartGreeting {
+    if (LCPetManager.shared.desktopOnlyHidesPet || self.hidden) return;
+    LCPetState s = LCPetManager.shared.state;
+    if (s.sleeping || s.stage == LCPetStageEgg) return;
+    NSInteger h = LCPetHourNow();
+    NSString *kind = (h >= 7 && h < 9) ? @"morning" : (h >= 23 ? @"night" : nil);
+    if (!kind) return;
+    NSDateComponents *dc = [NSCalendar.currentCalendar
+        components:NSCalendarUnitYear|NSCalendarUnitMonth|NSCalendarUnitDay
+        fromDate:NSDate.date];
+    NSString *key = [NSString stringWithFormat:@"%@-%ld-%ld-%ld", kind,
+                     (long)dc.year, (long)dc.month, (long)dc.day];
+    NSString *path = [LCPetDir() stringByAppendingPathComponent:@"daypart-greet.txt"];
+    NSString *last = [NSString stringWithContentsOfFile:path
+        encoding:NSUTF8StringEncoding error:NULL];
+    if ([last isEqualToString:key]) return;
+    [key writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    [self showBubble:[kind isEqualToString:@"morning"]
+        ? @"早上好呀！睡得好吗~" : @"有点困了…你也早点休息哦" seconds:2.8];
+}
+// 桌面漫步：每 1–3 分钟偶尔自己走一小段，状态正常/开心、非贴边非面板才走。
+- (void)scheduleWalk {
+    if (_walkScheduled) return;
+    _walkScheduled = YES;
+    __weak LCPetOverlayView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)((60 + arc4random_uniform(121)) * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            LCPetOverlayView *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf->_walkScheduled = NO;
+            [strongSelf checkDaypartGreeting];
+            [strongSelf maybeWalk];
+            [strongSelf scheduleWalk];
+        });
+}
+- (void)maybeWalk {
+    if (_walking || _dragging || self.docked || self.hidden || !self.superview) return;
+    if (LCPetManager.shared.panelOpen || LCPetManager.shared.desktopOnlyHidesPet) return;
+    if (self.radialView && !self.radialView.hidden) return;
+    if (self.petView.expression != LCPetExprNormal &&
+        self.petView.expression != LCPetExprHappy) return;
+    if (!self.petView.isIdleState) return;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    if (LCPetIsNight() && arc4random_uniform(2)) return; // 夜里少走动
+    [self checkDaypartGreeting];
+    CGRect host = self.superview.bounds;
+    CGFloat w = self.frame.size.width, hgt = self.frame.size.height;
+    CGFloat dx = (60 + arc4random_uniform(81)) * (arc4random_uniform(2) ? 1 : -1);
+    CGFloat dy = (int)arc4random_uniform(81) - 40;
+    CGPoint target = CGPointMake(
+        MAX(w/2 + 4, MIN(self.center.x + dx, host.size.width - w/2 - 4)),
+        MAX(hgt/2 + 4, MIN(self.center.y + dy, host.size.height - hgt/2 - 4)));
+    if (hypot(target.x - self.center.x, target.y - self.center.y) < 30) return;
+    BOOL left = target.x < self.center.x;
+    if (![self.petView playWalkFacingLeft:left]) return;
+    _walking = YES;
+    double dur = hypot(target.x - self.center.x, target.y - self.center.y) / 45.0;
+    __weak LCPetOverlayView *weakSelf = self;
+    [UIView animateWithDuration:dur delay:0
+        options:UIViewAnimationOptionCurveLinear |
+                UIViewAnimationOptionAllowUserInteraction
+        animations:^{ weakSelf.center = target; }
+        completion:^(BOOL done) {
+            LCPetOverlayView *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf->_walking) return;
+            strongSelf->_walking = NO;
+            [strongSelf.petView endWalkAndSit]; // 走到停下坐好
+        }];
+}
+- (void)stopWalk { // 用户触摸立即停，停在当前位置坐好
+    if (!_walking) return;
+    _walking = NO;
+    CALayer *pres = self.layer.presentationLayer;
+    if (pres) self.center = pres.position;
+    [self.layer removeAllAnimations];
+    [self.petView endWalkAndSit];
 }
 - (void)blink {
     if (self.petView.expression == LCPetExprSleeping) return;
@@ -1585,16 +1702,19 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 #pragma mark 手势
 - (void)onTap:(UITapGestureRecognizer *)g {
+    [self stopWalk];
     [self hideRadialMenu];
     if (self.docked) [self undock];
     [LCPetManager.shared petTouched];
 }
 - (void)onDoubleTap:(UITapGestureRecognizer *)g {
+    [self stopWalk];
     [self hideRadialMenu];
     [LCPetManager.shared showPanel]; // 双击仍开完整面板
 }
 - (void)onLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
+    [self stopWalk];
     if (LCPetManager.shared.desktopOnlyHidesPet) return;
     if (self.radialView && !self.radialView.hidden) { [self hideRadialMenu]; return; }
     if (self.docked) [self undock];
@@ -1684,6 +1804,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)onPan:(UIPanGestureRecognizer *)g {
     CGPoint t = [g translationInView:self.superview];
     if (g.state == UIGestureRecognizerStateBegan) {
+        [self stopWalk];
         _dragging = NO; _panStartCenter = self.center; _panStartTranslation = t;
         return;
     }
@@ -1709,17 +1830,35 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [self undock];
             if (self.superview) [self.superview bringSubviewToFront:self];
         }
-        // 直接跟随手指位移，不做倾斜/动画延迟，拖动更跟手
+        // 跟随手指位移（无延迟），同时倾斜+四脚挣扎感：按速度倾、轻微摆动缩放
         self.center = CGPointMake(_panStartCenter.x + t.x,
                                   _panStartCenter.y + t.y);
+        CGFloat vx = [g velocityInView:self.superview].x;
+        CGFloat tilt = MAX(-0.28, MIN(0.28, vx / 1600.0)) +
+            sin(NSDate.date.timeIntervalSince1970 * 18) * 0.06;
+        CGFloat wiggle = 1.0 + sin(NSDate.date.timeIntervalSince1970 * 22) * 0.03;
+        self.petView.transform = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(1.05 * wiggle, 0.95 / wiggle),
+            CGAffineTransformMakeRotation(tilt));
         return;
     }
     if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
         BOOL wasDragging = _dragging;
         _dragging = NO;
-        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.5
-            initialSpringVelocity:4 options:0
-            animations:^{ self.petView.transform = CGAffineTransformIdentity; } completion:nil];
+        if (wasDragging) { // 松手落地 squash 弹一下再回正
+            [UIView animateWithDuration:0.1 animations:^{
+                self.petView.transform = CGAffineTransformMakeScale(1.16, 0.82);
+            } completion:^(BOOL done) {
+                [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.35
+                    initialSpringVelocity:6 options:0
+                    animations:^{ self.petView.transform = CGAffineTransformIdentity; }
+                    completion:nil];
+            }];
+        } else {
+            [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.5
+                initialSpringVelocity:4 options:0
+                animations:^{ self.petView.transform = CGAffineTransformIdentity; } completion:nil];
+        }
         if (wasDragging) [self dockIfNearEdge];
         else [LCPetManager.shared petTouched]; // 抚摸结束结算一次
     }
