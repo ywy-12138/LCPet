@@ -33,28 +33,46 @@ static BOOL LCPetBoolSignal(NSString *name) {
     return NO;
 }
 static BOOL LCPetIsGuestProcess(void) {
+    static int cached = -1; // 进程身份不会变，缓存避免日志/每秒判定反复跑
+    if (cached >= 0) return cached == 1;
+    BOOL guest = NO;
     @try {
         for (NSString *name in @[@"guestAppInfo", @"lcGuestAppId"]) {
             SEL sel = NSSelectorFromString(name);
             if ([NSUserDefaults respondsToSelector:sel] &&
                 ((id (*)(id, SEL))[NSUserDefaults methodForSelector:sel])(
                     NSUserDefaults.class, sel))
-                return YES;
+                guest = YES;
         }
         SEL lmb = NSSelectorFromString(@"lcMainBundle");
         if ([NSUserDefaults respondsToSelector:lmb]) {
             NSBundle *orig = ((id (*)(id, SEL))[NSUserDefaults methodForSelector:lmb])(
                 NSUserDefaults.class, lmb);
             if (orig && ![orig.bundlePath isEqualToString:NSBundle.mainBundle.bundlePath])
-                return YES;
+                guest = YES;
         }
         const char *home = getenv("HOME"), *lcHome = getenv("LC_HOME_PATH");
-        if (home && lcHome && strcmp(home, lcHome) != 0) return YES;
+        if (home && lcHome && strcmp(home, lcHome) != 0) guest = YES;
     } @catch (NSException *e) {}
-    if (LCPetPathInGuestApps(NSHomeDirectory())) return YES;
-    if (LCPetPathInGuestApps(NSBundle.mainBundle.bundlePath)) return YES;
-    if (LCPetPathInGuestApps(NSBundle.mainBundle.executablePath)) return YES;
-    return NO;
+    if (LCPetPathInGuestApps(NSHomeDirectory())) guest = YES;
+    if (LCPetPathInGuestApps(NSBundle.mainBundle.bundlePath)) guest = YES;
+    if (LCPetPathInGuestApps(NSBundle.mainBundle.executablePath)) guest = YES;
+    // LiveProcess 承载 guest 时上面信号可能全失效（HOME/bundle 都像本体），
+    // 改为正向认本体：三项全对上才算桌面宿主，任一不对一律 guest。
+    // 本体：进程名 LiveContainer + bundle id 含 livecontainer（侧载改 id
+    // 一般是追加后缀，仍含）+ 可执行路径不在 LiveProcess/Applications/.appex。
+    NSString *proc = NSProcessInfo.processInfo.processName ?: @"";
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"";
+    NSString *exec = NSBundle.mainBundle.executablePath ?: @"";
+    NSString *bpath = NSBundle.mainBundle.bundlePath ?: @"";
+    if (![proc isEqualToString:@"LiveContainer"]) guest = YES;
+    if (![bid rangeOfString:@"livecontainer" options:NSCaseInsensitiveSearch].location != NSNotFound) guest = YES;
+    if ([exec containsString:@"LiveProcess"] ||
+        [exec containsString:@"/Applications/"] ||
+        [bpath containsString:@"LiveProcess"] ||
+        [bpath containsString:@".appex"]) guest = YES;
+    cached = guest ? 1 : 0;
+    return guest;
 }
 static BOOL LCPetIsExtension(void) {
     NSString *p = NSBundle.mainBundle.bundlePath ?: @"";
@@ -101,6 +119,18 @@ static void LCPetLog(NSString *stage) {
         FILE *f = fopen(path.fileSystemRepresentation, "a");
         if (f) { fputs(line.UTF8String, f); fclose(f); }
     } @catch (NSException *e) {}
+}
+
+// 真机定位仅桌面不生效：把判定输入全打出来
+static void LCPetLogIdentity(BOOL desktopOnly) {
+    const char *home = getenv("HOME"), *lcHome = getenv("LC_HOME_PATH");
+    LCPetLog([NSString stringWithFormat:
+        @"start-identity process=%@ bundleId=%@ home=%s lcHome=%s exec=%@ isGuest=%d desktopOnly=%d",
+        NSProcessInfo.processInfo.processName ?: @"?",
+        NSBundle.mainBundle.bundleIdentifier ?: @"?",
+        home ?: "(null)", lcHome ?: "(null)",
+        NSBundle.mainBundle.executablePath ?: @"?",
+        LCPetIsGuestProcess(), desktopOnly]);
 }
 
 #pragma mark - 存档序列化
@@ -200,6 +230,14 @@ static NSString *LCPetSkinName(NSInteger skin) {
 @end
 @implementation LCPetWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    // 环形菜单打开时全屏可点（点空白收起），优先于宠物区域判定
+    UIView *radial = [self.overlay valueForKey:@"radialView"];
+    if (radial && !radial.hidden && radial.superview) {
+        CGPoint rp = CGPointMake(point.x - radial.frame.origin.x,
+                                 point.y - radial.frame.origin.y);
+        UIView *hit = [radial hitTest:rp withEvent:event];
+        if (hit) return hit;
+    }
     if (!self.overlay || self.overlay.hidden) return nil;
     CGRect f = self.overlay.frame;
     CGFloat sc = f.size.width / 160.0;
@@ -227,6 +265,7 @@ static NSString *LCPetSkinName(NSInteger skin) {
 - (LCPetActionResult)performAction:(NSInteger)action; // 见 LCPetAction 枚举
 - (void)petTouched;       // 点按/抚摸结束：结算数值并播动画
 - (void)showPanel;
+- (void)ensureOverlay;
 - (void)scheduleNotifications;
 - (void)requestNotificationAuth:(void (^)(BOOL granted))done;
 - (void)sendTestNotification;
@@ -295,6 +334,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSString *_stateKey;   // 当前状态动画标识（sleep/sick/idle/hungry…），防 intro 重播
     NSUInteger _animGen;   // 播放代次，作废过期的完成回调
     NSString *_lastIdleAct; // 上一件自主小事，防连续重复两次
+    UIImageView *_fadeView; // 切换动画时旧帧交叉淡化层，防突然变姿势
+    NSArray *_animFrames;   // 当前播放帧序列（算当前帧/恢复进度用）
+    NSTimeInterval _animStartAt;
+    double _animDuration;
+    NSString *_lastPoseName; NSTimeInterval _lastPoseAt; // 防摸摸/开心重复触发同一动作
 }
 + (NSString *)assetPath:(NSString *)name {
     NSString *dir = [LCPetDir() stringByAppendingPathComponent:@"assets"];
@@ -353,6 +397,24 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [frames addObject:frames[i]];
     double duration = frames.count / MAX(1.0, fps);
     NSUInteger gen = ++_animGen;
+    // 交叉淡化：把当前帧放到淡化层，新动画在其下开始，0.15s 淡出旧帧，
+    // 摸它/陪玩/开心不再硬切到举手帧。
+    UIImage *curFrame = nil;
+    if (_animFrames.count && _animDuration > 0 && !_poseView.hidden) {
+        double el = NSDate.date.timeIntervalSince1970 - _animStartAt;
+        double pos = _animLooping ? fmod(el, _animDuration) : MIN(el, _animDuration);
+        NSInteger idx = MIN((NSInteger)_animFrames.count - 1,
+                            (NSInteger)(pos / _animDuration * _animFrames.count));
+        if (idx >= 0) curFrame = _animFrames[idx];
+    }
+    if (curFrame && _fadeView) {
+        _fadeView.image = curFrame;
+        _fadeView.frame = _poseView.frame;
+        _fadeView.alpha = 1; _fadeView.hidden = NO;
+        [self bringSubviewToFront:_fadeView];
+        [UIView animateWithDuration:0.15 animations:^{ _fadeView.alpha = 0; }
+            completion:^(BOOL done) { _fadeView.hidden = YES; }];
+    }
     [_poseView stopAnimating];
     _poseView.animationImages = frames;
     _poseView.animationDuration = duration;
@@ -362,6 +424,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [_poseView startAnimating];
     _currentAnim = [name copy];
     _animLooping = loop;
+    _animFrames = [frames copy];
+    _animStartAt = NSDate.date.timeIntervalSince1970;
+    _animDuration = duration;
     _poseUntil = loop ? 0 : NSDate.date.timeIntervalSince1970 + duration;
     if (!loop) {
         __strong LCPetView *strongSelf = self;
@@ -387,7 +452,28 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _poseView.animationImages = nil;
     _currentAnim = nil;
     _animLooping = NO;
+    _animFrames = nil; _animDuration = 0;
     _stateKey = nil;
+}
+// overlay 被摘下/重新挂上、App 切回前台时 UIImageView 动画会被系统停掉或从头播；
+// 按已播时长把帧序列旋转到当前进度续播，不重播 intro、不跳回第一帧。
+- (void)resumeAnimIfNeeded {
+    if (!_animLooping || !_animFrames.count || _animDuration <= 0) return;
+    if (_poseView.isAnimating) return;
+    double el = NSDate.date.timeIntervalSince1970 - _animStartAt;
+    NSInteger idx = (NSInteger)(fmod(el, _animDuration) / _animDuration *
+                                _animFrames.count) % (NSInteger)_animFrames.count;
+    NSMutableArray *rot = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)_animFrames.count; i++)
+        [rot addObject:_animFrames[(idx + i) % (NSInteger)_animFrames.count]];
+    _poseView.animationImages = rot;
+    _poseView.animationDuration = _animDuration;
+    _poseView.animationRepeatCount = 0;
+    _poseView.image = rot.firstObject;
+    _poseView.hidden = NO;
+    [_poseView startAnimating];
+    _animFrames = [rot copy];
+    _animStartAt = NSDate.date.timeIntervalSince1970;
 }
 - (UIImageView *)layerView:(NSString *)name {
     UIImageView *v = [[UIImageView alloc] initWithImage:[LCPetView imageFromAsset:name]];
@@ -408,6 +494,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         _poseView.contentMode = UIViewContentModeScaleAspectFit;
         _poseView.hidden = YES;
         [self addSubview:_poseView];
+        _fadeView = [[UIImageView alloc] initWithFrame:frame];
+        _fadeView.userInteractionEnabled = NO;
+        _fadeView.contentMode = UIViewContentModeScaleAspectFit;
+        _fadeView.hidden = YES; _fadeView.alpha = 0;
+        [self addSubview:_fadeView];
         _idlePose = @"sit";
         [self updateShibaLayers];
     }
@@ -435,6 +526,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (void)layoutShibaLayers {
     _poseView.frame = self.bounds;
+    _fadeView.frame = self.bounds;
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self resumeAnimIfNeeded]; // 重新挂上续播，不从头
 }
 - (void)startShibaIdle {
     if (_idleStarted) return;
@@ -517,6 +613,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         self.bubbleHandler(line);
 }
 - (void)showPose:(NSString *)name seconds:(double)sec {
+    // 摸摸会经 refresh(变开心)+playPettingAnimation 两路触发同一 wave，
+    // 0.6s 内同名动作只播一次，防重启到举手帧显得突然。
+    NSTimeInterval nowTs = NSDate.date.timeIntervalSince1970;
+    if ([name isEqualToString:_lastPoseName] && nowTs - _lastPoseAt < 0.6) return;
+    _lastPoseName = [name copy]; _lastPoseAt = nowTs;
     // 一次性动作：intro 段一次 + 尾段有限循环，播完回状态动画；帧缺失回退静态 pose
     __strong LCPetView *strongSelf = self;
     if ([name isEqualToString:@"eat"] || [name isEqualToString:@"snack"]) {
@@ -551,9 +652,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         };
         NSString *anim = animForPose[name];
         if (anim) {
-            // wave 整段 8 秒太长，截到约 3 秒（24 帧）
+            // 从第 0 帧完整抬爪过程播起（交叉淡化在 playAnim 里），不截到举手帧。
+            // wave/jump/bark 截前 24 帧约 3 秒；frisbee 陪玩播完整段（挥爪→汪汪→跳）。
             NSArray *frames = [self framesForAnim:anim];
-            double to = frames ? MIN(1.0, 24.0 / frames.count) : 1;
+            double to = [name isEqualToString:@"frisbee"] ? 1
+                        : (frames ? MIN(1.0, 24.0 / frames.count) : 1);
             if ([self playAnim:anim from:0 to:to fps:8 loop:NO pingPong:NO then:nil]) return;
         }
     }
@@ -598,7 +701,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     // 一次性动作播放中不被状态刷新打断（睡着被喂食等播完再切新状态）
     if (NSDate.date.timeIntervalSince1970 < _poseUntil) return;
     NSString *key = [self desiredStateKey];
-    if ([key isEqualToString:_stateKey]) return; // 已在该状态，别重启 intro
+    if ([key isEqualToString:_stateKey]) { // 状态未变：续播当前进度，绝不重播 intro
+        [self resumeAnimIfNeeded];
+        return;
+    }
     _stateKey = key;
     __strong LCPetView *strongSelf = self;
     BOOL ok = NO;
@@ -634,16 +740,20 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)playHeadShake { [self showPose:@"wave" seconds:1.6]; }
 - (void)playExcitedWag { [self showPose:@"jump" seconds:1.2]; }
 - (void)setExpression:(LCPetExpression)e {
+    if (e == _expression) { [self updateShibaLayers]; return; } // refresh 同状态不重播
     BOOL becameHappy = e == LCPetExprHappy && _expression != LCPetExprHappy;
     _expression = e; [self updateShibaLayers]; [self setNeedsDisplay];
     if (becameHappy) [self showPose:@"wave" seconds:1.6]; // 开心挥爪一遍回 idle
 }
 - (void)setSkin:(NSInteger)skin {
-    (void)skin; _skin = LCPetSkinShiba;
+    (void)skin;
+    if (_skin == LCPetSkinShiba && _stateKey) return; // refresh 反复 setSkin 不重启
+    _skin = LCPetSkinShiba;
     [self updateShibaLayers]; [self setNeedsDisplay];
 }
 - (void)setBlinking:(BOOL)b {
-    _blinking = b; [self updateShibaLayers]; [self setNeedsDisplay];
+    if (_blinking == b) return;
+    _blinking = b; [self setNeedsDisplay]; // 眨眼只重绘程序绘制层，不碰帧动画
 }
 // Q版猫咪 / 柴犬：大头小身、腮红、大眼睛；表情与眨眼共用状态
 - (void)qOval:(CGRect)r color:(UIColor *)c {
@@ -1091,6 +1201,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)refreshFromState:(const LCPetState *)s;
 - (void)startIdle;
 - (void)applyScale:(double)scale;
+@property (nonatomic, strong) UIView *radialView; // 长按环形菜单（挂在 superview 上）
+- (void)showRadialMenu;
+- (void)hideRadialMenu;
 @end
 
 @implementation LCPetOverlayView {
@@ -1098,6 +1211,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     CGPoint _panStartCenter; CGPoint _panStartTranslation;
     BOOL _dragging; NSTimeInterval _lastHeartAt; int _tapStreak;
     NSTimeInterval _lastTapAt;
+    BOOL _idleStarted;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -1153,6 +1267,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [self.petView setNeedsDisplay];
 }
 - (void)startIdle {
+    if (LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly) return;
+    if (_idleStarted) return; // 重复调用不重启呼吸/定时器（每次进App不从头演）
+    _idleStarted = YES;
     [self.petView.layer removeAnimationForKey:@"breathe"];
     CABasicAnimation *breathe = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     breathe.fromValue = @1.0; breathe.toValue = @1.035;
@@ -1192,6 +1309,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [self.petView.layer addAnimation:hop forKey:@"hop"];
 }
 - (void)showBubble:(NSString *)text seconds:(NSTimeInterval)seconds {
+    if (LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly) return;
     self.bubble.text = text;
     [UIView animateWithDuration:0.2 animations:^{ self.bubble.alpha = 1; }];
     [_bubbleTimer invalidate];
@@ -1284,9 +1402,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [self showBubble:action == LCPetActionMeal ? @"啊呜啊呜，好吃！" : @"甜甜的！" seconds:2];
             break;
         case LCPetActionPlay:
-            [self.petView showPose:@"frisbee" seconds:2.5];
+            [self.petView showPose:@"frisbee" seconds:2.5]; // 完整段，不再叠jump硬切
             [self hop];
-            [self.petView playExcitedWag];
             [self spawnSymbols:@"★" color:[UIColor systemYellowColor] count:6];
             [self showBubble:@"再来一次！" seconds:2];
             break;
@@ -1333,34 +1450,89 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 #pragma mark 手势
 - (void)onTap:(UITapGestureRecognizer *)g {
+    [self hideRadialMenu];
     if (self.docked) [self undock];
     [LCPetManager.shared petTouched];
 }
 - (void)onDoubleTap:(UITapGestureRecognizer *)g {
-    [LCPetManager.shared showPanel];
+    [self hideRadialMenu];
+    [LCPetManager.shared showPanel]; // 双击仍开完整面板
 }
 - (void)onLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
-    UIViewController *top = LCPetTopVC();
-    if (!top) return;
-    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"照顾宠物"
-        message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray *items = @[@[@"喂正餐", @(LCPetActionMeal)], @[@"陪玩", @(LCPetActionPlay)],
-                       @[@"洗澡", @(LCPetActionBath)], @[@"睡觉 / 唤醒", @(LCPetActionSleepWake)],
-                       @[@"打开照顾面板", @(-1)]];
-    for (NSArray *item in items) {
-        NSInteger act = [item[1] integerValue];
-        [menu addAction:[UIAlertAction actionWithTitle:item[0]
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                if (act < 0) [LCPetManager.shared showPanel];
-                else [LCPetManager.shared performAction:act];
-            }]];
+    if (LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly) return;
+    if (self.radialView && !self.radialView.hidden) { [self hideRadialMenu]; return; }
+    if (self.docked) [self undock];
+    [self showRadialMenu];
+}
+// 环形照顾菜单：8 个按钮围着宠物一圈，点空白收起，靠边自动挪圆心不出屏。
+- (void)showRadialMenu {
+    UIView *host = self.superview;
+    if (!host) return;
+    [self hideRadialMenu];
+    UIView *backdrop = [[UIView alloc] initWithFrame:host.bounds];
+    backdrop.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(onRadialBackdropTap:)];
+    [backdrop addGestureRecognizer:tap];
+    [host addSubview:backdrop];
+    self.radialView = backdrop;
+    // 宠物中心（host 坐标），圆心夹到屏幕内：半径+按钮半宽不超边
+    CGFloat btn = 58, radius = 96;
+    CGFloat margin = radius + btn / 2 + 8;
+    if (host.bounds.size.width < margin * 2)
+        radius = MAX(64, host.bounds.size.width / 2 - btn / 2 - 8);
+    margin = radius + btn / 2 + 8;
+    CGPoint c = CGPointMake(self.frame.origin.x + self.petView.center.x,
+                            self.frame.origin.y + self.petView.center.y);
+    c.x = MAX(margin, MIN(c.x, host.bounds.size.width - margin));
+    c.y = MAX(margin, MIN(c.y, host.bounds.size.height - margin));
+    NSArray *items = @[
+        @[@"🍚\n喂食", @(LCPetActionMeal)], @[@"🍪\n零食", @(LCPetActionSnack)],
+        @[@"🧶\n陪玩", @(LCPetActionPlay)], @[@"🫧\n洗澡", @(LCPetActionBath)],
+        @[@"🧹\n清理", @(LCPetActionClean)], @[@"🌙\n睡觉", @(LCPetActionSleepWake)],
+        @[@"💊\n吃药", @(LCPetActionMedicine)], @[@"⚙️\n设置", @(-1)]];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        double ang = -M_PI / 2 + i * (2 * M_PI / items.count);
+        CGPoint target = CGPointMake(c.x + radius * cos(ang), c.y + radius * sin(ang));
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(0, 0, btn, btn);
+        b.center = c; // 从宠物中心弹出
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.96];
+        b.layer.cornerRadius = btn / 2;
+        b.layer.shadowColor = [UIColor blackColor].CGColor;
+        b.layer.shadowOpacity = 0.25; b.layer.shadowOffset = CGSizeMake(0, 2);
+        [b setTitle:items[i][0] forState:UIControlStateNormal];
+        [b setTitleColor:[UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1]
+                forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        b.titleLabel.numberOfLines = 2;
+        b.titleLabel.textAlignment = NSTextAlignmentCenter;
+        b.tag = [items[i][1] integerValue];
+        [b addTarget:self action:@selector(onRadialButton:)
+            forControlEvents:UIControlEventTouchUpInside];
+        b.alpha = 0; b.transform = CGAffineTransformMakeScale(0.3, 0.3);
+        [backdrop addSubview:b];
+        [UIView animateWithDuration:0.35 delay:i * 0.03
+            usingSpringWithDamping:0.6 initialSpringVelocity:6 options:0
+            animations:^{ b.center = target; b.alpha = 1;
+                          b.transform = CGAffineTransformIdentity; }
+            completion:nil];
     }
-    [menu addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    menu.popoverPresentationController.sourceView = self.petView;
-    menu.popoverPresentationController.sourceRect = self.petView.bounds;
-    [top presentViewController:menu animated:YES completion:nil];
+}
+- (void)hideRadialMenu {
+    if (!self.radialView) return;
+    UIView *v = self.radialView;
+    self.radialView = nil;
+    [UIView animateWithDuration:0.18 animations:^{ v.alpha = 0; }
+        completion:^(BOOL done) { [v removeFromSuperview]; }];
+}
+- (void)onRadialBackdropTap:(UITapGestureRecognizer *)g { [self hideRadialMenu]; }
+- (void)onRadialButton:(UIButton *)b {
+    NSInteger act = b.tag;
+    [self hideRadialMenu];
+    if (act < 0) [LCPetManager.shared showPanel]; // 设置=完整面板
+    else [LCPetManager.shared performAction:act];
 }
 - (void)onPan:(UIPanGestureRecognizer *)g {
     CGPoint t = [g translationInView:self.superview];
@@ -1384,6 +1556,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             return;
         }
         if (!_dragging) {
+            [self hideRadialMenu];
             _dragging = YES;
             self.petView.transform = CGAffineTransformIdentity;
             [self undock];
@@ -1792,16 +1965,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (void)closePanel {
     LCPetManager.shared.panelOpen = NO;
-    LCPetManager.shared.overlay.hidden =
-        LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly;
+    [LCPetManager.shared ensureOverlay];
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     if (self.isBeingDismissed) {
         LCPetManager.shared.panelOpen = NO;
-        LCPetManager.shared.overlay.hidden =
-        LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly;
+        [LCPetManager.shared ensureOverlay];
     }
 }
 @end
@@ -1949,6 +2120,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _started = YES;
     LCPetLog(@"start-begin");
     [self peekSave]; // 先读 desktopOnly/stage，再决定显不显示、显示什么
+    LCPetLogIdentity(self.desktopOnly);
     self.overlay = [[LCPetOverlayView alloc] initWithFrame:CGRectMake(0, 0, 160, 150)];
     self.overlay.hidden = YES; // 读档刷新完成前绝不露面
     LCPetState peeked = self.state;
@@ -1960,7 +2132,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [self ensureOverlay]; // guest+仅桌面时内部守卫，永不 attach/显示
     LCPetLog(@"overlay-ensured");
     LCPetLog(@"before-idle");
-    @try { [self.overlay startIdle]; } @catch (NSException *e) { LCPetLog(@"idle-exception"); }
+    if (!(self.isGuest && self.desktopOnly))
+        @try { [self.overlay startIdle]; } @catch (NSException *e) { LCPetLog(@"idle-exception"); }
     LCPetLog(@"idle-started");
     LCPetState s = self.state;
     if (self.isGuest && self.desktopOnly) { /* App 内不出现 */ }
@@ -2035,6 +2208,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (!_saveLoaded) [self peekSave];
     if (self.isGuest && self.desktopOnly) {
         // 仅桌面显示：guest 从不 attach/显示（全路径守卫，杜绝闪现）
+        [self.overlay hideRadialMenu];
         self.overlay.hidden = YES;
         [self.overlay removeFromSuperview];
         if (self.petWindow) self.petWindow.hidden = YES;
@@ -2081,6 +2255,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     self.overlay.alpha = MAX(self.overlay.alpha, 0.85);
     // 读档完成前保持隐藏，刷新后再由 ensure/claim 决定显示
     self.overlay.hidden = !_saveLoaded || self.panelOpen;
+    if (!self.overlay.hidden) [self.overlay startIdle]; // 开关关掉后 guest 也能启动待机
 }
 
 - (void)onTick {
@@ -2098,8 +2273,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         if (d[@"desktopOnly"]) _desktopOnly = [d[@"desktopOnly"] boolValue];
     }
     if (self.desktopOnly && self.isGuest) {
+        [self.overlay hideRadialMenu];
         self.overlay.hidden = YES; // 仅桌面显示：App 内不出现、不认领（守卫在 attach 前）
         [self.overlay removeFromSuperview];
+        if (self.petWindow) self.petWindow.hidden = YES;
         return;
     }
     [self ensureOverlay];
@@ -2131,8 +2308,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)onBecomeActive {
     [self updateOffline:YES block:nil]; // 先读档（含 desktopOnly）再决定显示
     if (self.isGuest && self.desktopOnly) {
+        [self.overlay hideRadialMenu];
         self.overlay.hidden = YES;
         [self.overlay removeFromSuperview];
+        if (self.petWindow) self.petWindow.hidden = YES;
         return;
     }
     [self ensureOverlay];
@@ -2234,6 +2413,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 
 - (void)showPanel {
+    if (self.isGuest && self.desktopOnly) return; // App内不出现也不弹面板
     if (self.panelOpen) return;
     UIViewController *top = LCPetTopVC();
     if (!top || top.presentedViewController) return;
