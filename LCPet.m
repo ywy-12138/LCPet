@@ -324,41 +324,44 @@ static void LCPetCollectVCNames(UIViewController *vc, NSMutableArray *out, int d
     if (vc.presentedViewController)
         LCPetCollectVCNames(vc.presentedViewController, out, depth + 1);
 }
-static BOOL LCPetIsLCHomeVisible(void) {
+static UIWindow *LCPetHomeWindow(void) {
+    // 学 LCUpdateChecker：不靠 key window/激活信号（guest 不收 DidBecomeActive、
+    // 回桌面后主页窗口未必是 key，只认 key 会永远认不出=宠物不回来）。
+    // 认任意普通层级窗口里链含 LC 主页且不含 guest 场景的那个窗口，
+    // 宠物直接挂它上面，guest 窗口盖住时天然遮挡。
     NSMutableArray *names = [NSMutableArray array];
-    BOOL home = NO;
+    UIWindow *found = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.hidden || w.windowLevel != UIWindowLevelNormal) continue;
+            if (w.windowLevel != UIWindowLevelNormal) continue;
             if ([NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) continue;
             NSMutableArray *chain = [NSMutableArray array];
             LCPetCollectVCNames(w.rootViewController, chain, 0);
-            [names addObject:[NSString stringWithFormat:@"%@%@:%@",
-                w.isKeyWindow ? @"*" : @"", NSStringFromClass(w.class),
+            [names addObject:[NSString stringWithFormat:@"%@%@%@:%@",
+                w.isKeyWindow ? @"*" : @"", w.hidden ? @"(hidden)" : @"",
+                NSStringFromClass(w.class),
                 [chain componentsJoinedByString:@">"]]];
-            if (!w.isKeyWindow) continue; // 只认当前 key window，多任务 guest 窗口不算主页
+            BOOL home = NO, guestScene = NO;
             for (NSString *n in chain) {
-                if ([n containsString:@"AppScene"] || [n containsString:@"Multitask"])
-                    { home = NO; break; }
-                if ([n containsString:@"LCTabView"] ||
-                    [n containsString:@"LCAppList"] ||
-                    [n containsString:@"LiveContainerSwiftUI"] ||
-                    [n containsString:@"LCSettingsView"] ||
-                    [n containsString:@"LCTweaksView"] ||
-                    [n containsString:@"LCSourcesView"])
-                    home = YES;
+                if ([n containsString:@"AppScene"] || [n containsString:@"Multitask"]) guestScene = YES;
+                if ([n containsString:@"LCTabView"] || [n containsString:@"LCAppList"] ||
+                    [n containsString:@"LiveContainerSwiftUI"] || [n containsString:@"LCSettingsView"] ||
+                    [n containsString:@"LCTweaksView"] || [n containsString:@"LCSourcesView"]) home = YES;
             }
+            if (home && !guestScene && !found) found = w;
+            if (home && !guestScene && w.isKeyWindow) found = w;
         }
     }
     static NSString *lastChain;
     NSString *joined = [names componentsJoinedByString:@" | "];
     if (![joined isEqualToString:lastChain]) {
         lastChain = [joined copy];
-        LCPetLog([NSString stringWithFormat:@"home-check home=%d chain=%@", home, joined]);
+        LCPetLog([NSString stringWithFormat:@"home-check home=%d chain=%@", found != nil, joined]);
     }
-    return home;
+    return found;
 }
+static BOOL LCPetIsLCHomeVisible(void) { return LCPetHomeWindow() != nil; }
 
 #pragma mark - 程序绘制的原创小宠物（无版权素材）
 
@@ -652,19 +655,19 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSString *line = nil;
     int lineChance = 15; // 台词低频，别吵
     if ([act isEqualToString:@"stand"]) {
-        ok = [self playAnim:@"stand" from:0 to:1 fps:8 loop:NO pingPong:NO then:nil];
+        ok = [self playAnim:@"stand" from:0 to:1 fps:12 loop:NO pingPong:NO then:nil];
         line = @"活动活动~";
     } else if ([act isEqualToString:@"wave"]) {
         // wave 段 64 帧：前段挥爪（与摸摸截短段一致）
-        ok = [self playAnim:@"wave" from:0 to:0.375 fps:8 loop:NO pingPong:NO then:nil];
+        ok = [self playAnim:@"wave" from:0 to:0.375 fps:12 loop:NO pingPong:NO then:nil];
         line = @"嘿嘿~"; lineChance = 20;
     } else if ([act isEqualToString:@"bark"]) {
         // wave 中段张嘴汪汪两次
-        ok = [self playAnim:@"wave" from:0.375 to:0.625 fps:8 loop:NO pingPong:NO then:nil];
+        ok = [self playAnim:@"wave" from:0.375 to:0.625 fps:12 loop:NO pingPong:NO then:nil];
         line = @"汪！"; lineChance = 50;
     } else if ([act isEqualToString:@"jump"]) {
         // wave 后段跳起落地
-        ok = [self playAnim:@"wave" from:0.625 to:1 fps:8 loop:NO pingPong:NO then:nil];
+        ok = [self playAnim:@"wave" from:0.625 to:1 fps:12 loop:NO pingPong:NO then:nil];
         line = @"蹦！"; lineChance = 20;
     } else if ([act isEqualToString:@"look"]) {
         // idle 中段慢速往返，像转头张望
@@ -696,7 +699,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     __strong LCPetView *strongSelf = self;
     if ([name isEqualToString:@"eat"] || [name isEqualToString:@"snack"]) {
         // 坐下+食盆段一次 → 咀嚼尾段往返约 3 秒 → 回 idle
-        BOOL ok = [self playAnim:@"eat" from:0 to:0.5 fps:8 loop:NO pingPong:NO then:^{
+        BOOL ok = [self playAnim:@"eat" from:0 to:0.5 fps:12 loop:NO pingPong:NO then:^{
             if ([strongSelf playAnim:@"eat" from:0.5 to:1 fps:8 loop:YES pingPong:YES then:nil]) {
                 strongSelf->_poseUntil = NSDate.date.timeIntervalSince1970 + 3;
                 NSUInteger gen = strongSelf->_animGen;
@@ -712,8 +715,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         if (ok) return;
     } else if ([name isEqualToString:@"bath"]) {
         // 入浴段一次 → 扑水段播一遍 → 回 idle（不整段循环）
-        BOOL ok = [self playAnim:@"bath" from:0 to:0.35 fps:8 loop:NO pingPong:NO then:^{
-            [strongSelf playAnim:@"bath" from:0.35 to:1 fps:8 loop:NO pingPong:NO then:nil];
+        BOOL ok = [self playAnim:@"bath" from:0 to:0.35 fps:12 loop:NO pingPong:NO then:^{
+            [strongSelf playAnim:@"bath" from:0.35 to:1 fps:12 loop:NO pingPong:NO then:nil];
         }];
         if (ok) return;
     } else if ([name isEqualToString:@"sick"]) {
@@ -721,7 +724,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         if ([_stateKey isEqualToString:@"sick"]) return;
         if ([self playAnim:@"sick" from:0.55 to:1 fps:4 loop:NO pingPong:YES then:nil]) return;
     } else if ([name isEqualToString:@"frisbee"] &&
-               [self playAnim:@"frisbee" from:0 to:1 fps:8 loop:NO pingPong:NO then:nil]) {
+               [self playAnim:@"frisbee" from:0 to:1 fps:12 loop:NO pingPong:NO then:nil]) {
         return; // 陪玩飞盘帧 anim_frisbee_*，缺失回退 wave 完整段
     } else {
         NSDictionary *animForPose = @{
@@ -734,7 +737,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             NSArray *frames = [self framesForAnim:anim];
             double to = [name isEqualToString:@"frisbee"] ? 1
                         : (frames ? MIN(1.0, 24.0 / frames.count) : 1);
-            if ([self playAnim:anim from:0 to:to fps:8 loop:NO pingPong:NO then:nil]) return;
+            if ([self playAnim:anim from:0 to:to fps:12 loop:NO pingPong:NO then:nil]) return;
         }
     }
     // 帧缺失也别静态 pose=PPT：有 idle 帧就播 idle 动画兜底
@@ -802,7 +805,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             ok = [self playAnim:@"sleep" from:0.82 to:1 fps:4 loop:YES pingPong:YES then:nil]; // 尾段呼吸，0.6 仍含趴下动作
         } else {
         // 本次会话新入睡：打哈欠趴下（前 60%）一次 → 尾段呼吸慢速往返循环
-        ok = [self playAnim:@"sleep" from:0 to:0.82 fps:8 loop:NO pingPong:NO then:^{
+        ok = [self playAnim:@"sleep" from:0 to:0.82 fps:12 loop:NO pingPong:NO then:^{
             if (![[strongSelf desiredStateKey] isEqualToString:@"sleep"]) {
                 strongSelf->_stateKey = nil; [strongSelf updateShibaLayers]; return;
             }
@@ -1586,7 +1589,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (c.y < 170) center += rightSide ? -0.5 : 0.5;
     if (c.y > host.bounds.size.height - 170) center += rightSide ? 0.5 : -0.5;
     double spread = M_PI * 0.95; // 约171度扇面，8个图标
-    CGFloat btn = 52, radius = 92;
+    CGFloat btn = 40, radius = 72;
     NSArray *items = @[
         @[@"fork.knife", @"喂食", @(LCPetActionMeal)],
         @[@"birthday.cake", @"零食", @(LCPetActionSnack)],
@@ -1609,7 +1612,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         if (icon) {
             if (@available(iOS 13.0, *)) {
                 UIImageSymbolConfiguration *cfg =
-                    [UIImageSymbolConfiguration configurationWithPointSize:30
+                    [UIImageSymbolConfiguration configurationWithPointSize:22
                         weight:UIImageSymbolWeightSemibold];
                 icon = [icon imageByApplyingSymbolConfiguration:cfg] ?: icon;
             }
@@ -2147,7 +2150,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (BOOL)isGuest { return LCPetIsGuestProcess(); } // 动态重判，信号晚到也能纠正
 - (BOOL)desktopOnlyHidesPet {
-    return _desktopOnly && (self.isGuest || !LCPetIsLCHomeVisible());
+    return _desktopOnly && !LCPetIsLCHomeVisible(); // 主页窗口在才显示；guest进程无主页窗口
 }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -2281,10 +2284,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     __block void (^claimLoop)(void) = nil;
     claimLoop = ^{
         [self onClaimTick];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), claimLoop);
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), claimLoop);
     LCPetLog(@"claim-loop-scheduled");
     __block void (^tickLoop)(void) = nil;
@@ -2338,12 +2341,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (self.desktopOnlyHidesPet) {
         // 仅桌面显示：guest 从不 attach/显示（全路径守卫，杜绝闪现）
         [self.overlay hideRadialMenu];
-        self.overlay.hidden = YES;
-        [self.overlay removeFromSuperview];
+        self.overlay.hidden = YES; // 只隐藏不摘除，回桌面 ensure 直接恢复
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
     }
-    UIWindow *hostWin = LCPetKeyWindow();
+    UIWindow *hostWin = self.desktopOnly ? (LCPetHomeWindow() ?: LCPetKeyWindow()) : LCPetKeyWindow();
     UIView *host = hostWin;
     if (!host) {
         if (!self.petWindow) {
@@ -2404,8 +2406,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
     if (self.desktopOnlyHidesPet) {
         [self.overlay hideRadialMenu];
-        self.overlay.hidden = YES; // 仅桌面显示：App 内不出现、不认领（守卫在 attach 前）
-        [self.overlay removeFromSuperview];
+        self.overlay.hidden = YES; // 仅桌面：App内隐藏不摘除
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
     }
@@ -2439,8 +2440,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [self updateOffline:YES block:nil]; // 先读档（含 desktopOnly）再决定显示
     if (self.desktopOnlyHidesPet) {
         [self.overlay hideRadialMenu];
-        self.overlay.hidden = YES;
-        [self.overlay removeFromSuperview];
+        self.overlay.hidden = YES; // 只隐藏不摘除，回桌面 ensure 直接恢复
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
     }
