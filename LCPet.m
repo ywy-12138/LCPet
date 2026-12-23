@@ -280,6 +280,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)playHeadShake;
 - (void)playExcitedWag;
 - (void)showPose:(NSString *)name seconds:(double)sec;
+- (void)startShibaIdle; // 待机自主小动作调度（20–45 秒随机一件小事）
+@property (nonatomic, copy) void (^bubbleHandler)(NSString *text); // 自主动作偶尔配台词
 @end
 
 @implementation LCPetView {
@@ -290,6 +292,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSMutableDictionary *_animCache; // name -> NSArray<UIImage*> 或 NSNull(缺失)
     NSString *_currentAnim;
     BOOL _animLooping;
+    NSString *_stateKey;   // 当前状态动画标识（sleep/sick/idle/hungry…），防 intro 重播
+    NSUInteger _animGen;   // 播放代次，作废过期的完成回调
+    NSString *_lastIdleAct; // 上一件自主小事，防连续重复两次
 }
 + (NSString *)assetPath:(NSString *)name {
     NSString *dir = [LCPetDir() stringByAppendingPathComponent:@"assets"];
@@ -326,18 +331,28 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
                     : [NSString stringWithFormat:@"anim-missing-%@", name]);
     return result;
 }
-// 播放帧动画（约 8fps）；loop=YES 循环，否则播一遍后回到状态动画。帧缺失返回 NO
-- (BOOL)playAnim:(NSString *)name loop:(BOOL)loop {
+// 帧区间播放（intro/loop 分段，参考 OpenPets/Codex Pets 状态行）：
+// from/to 为 0–1 比例（按实际帧数 clamp），fps 可调，pingPong 往返播减少接缝跳变，
+// loop=NO 播完调 then（被新动画取代则作废）。帧缺失返回 NO。
+- (BOOL)playAnim:(NSString *)name from:(double)from to:(double)to
+             fps:(double)fps loop:(BOOL)loop pingPong:(BOOL)pingPong
+            then:(void (^)(void))then {
     if (self.expression == LCPetExprEgg) return NO;
-    if (loop && _animLooping && [_currentAnim isEqualToString:name] &&
-        _poseView.isAnimating) return YES; // 已在循环，别重启
-    NSArray *frames = [self framesForAnim:name];
-    if (!frames) return NO;
+    NSArray *all = [self framesForAnim:name];
+    if (!all) return NO;
     // 只保留 idle 和当前动画的帧缓存，防多组大帧占内存
     for (NSString *key in _animCache.allKeys)
         if (![key isEqualToString:@"idle"] && ![key isEqualToString:name])
             [_animCache removeObjectForKey:key];
-    double duration = frames.count / 8.0;
+    NSInteger n = (NSInteger)all.count;
+    NSInteger a = MAX(0, MIN(n - 1, (NSInteger)(n * from)));
+    NSInteger b = MAX(a + 1, MIN(n, (NSInteger)ceil(n * to)));
+    NSMutableArray *frames = [[all subarrayWithRange:NSMakeRange(a, b - a)] mutableCopy];
+    if (pingPong && frames.count > 2)
+        for (NSInteger i = (NSInteger)frames.count - 2; i >= 1; i--)
+            [frames addObject:frames[i]];
+    double duration = frames.count / MAX(1.0, fps);
+    NSUInteger gen = ++_animGen;
     [_poseView stopAnimating];
     _poseView.animationImages = frames;
     _poseView.animationDuration = duration;
@@ -348,22 +363,31 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _currentAnim = [name copy];
     _animLooping = loop;
     _poseUntil = loop ? 0 : NSDate.date.timeIntervalSince1970 + duration;
-    if (!loop) { // 播完回到状态动画（idle/睡觉/生病等）
+    if (!loop) {
         __strong LCPetView *strongSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                        (int64_t)((duration + 0.05) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (NSDate.date.timeIntervalSince1970 >= strongSelf->_poseUntil)
+            if (strongSelf->_animGen != gen) return; // 已被新动画取代
+            if (then) then();
+            else if (NSDate.date.timeIntervalSince1970 >= strongSelf->_poseUntil) {
+                strongSelf->_stateKey = nil; // 重新评估状态（可能已变化）
                 [strongSelf updateShibaLayers];
+            }
         });
     }
     return YES;
 }
+- (BOOL)playAnim:(NSString *)name loop:(BOOL)loop {
+    return [self playAnim:name from:0 to:1 fps:8 loop:loop pingPong:loop then:nil];
+}
 - (void)stopAnim {
+    _animGen++; // 作废待执行的完成回调
     [_poseView stopAnimating];
     _poseView.animationImages = nil;
     _currentAnim = nil;
     _animLooping = NO;
+    _stateKey = nil;
 }
 - (UIImageView *)layerView:(NSString *)name {
     UIImageView *v = [[UIImageView alloc] initWithImage:[LCPetView imageFromAsset:name]];
@@ -415,39 +439,135 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)startShibaIdle {
     if (_idleStarted) return;
     _idleStarted = YES;
+    __strong LCPetView *strongSelf = self;
     __block void (^loop)(void) = nil;
     loop = ^{
-        if (self.expression == LCPetExprNormal &&
-            NSDate.date.timeIntervalSince1970 >= _poseUntil) {
-            // 平时 idle 循环，偶尔站起来活动一下再回 idle；
-            // 无帧动画时回退旧的静态 pose 轮换
-            if (![self playAnim:@"stand" loop:NO]) {
-                NSArray *poses = @[@"sit", @"stand", @"sit", @"bark", @"stand", @"wave"];
-                _idlePose = poses[arc4random_uniform((uint32_t)poses.count)];
-                [self updateShibaLayers];
-            }
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
+        [strongSelf maybeIdleAct];
+        // 20–45 秒随机间隔自己找点事做，别傻坐着，也别像定时表演
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                       (int64_t)((20 + arc4random_uniform(26)) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), loop);
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                   (int64_t)((20 + arc4random_uniform(26)) * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), loop);
 }
+// 待机自主小动作：现有帧区间组合，不加新素材。播完由播放器回调回 idle 循环。
+// 仅 Normal/Happy、idle 状态、非一次性动作中、面板未开、未靠边隐藏时触发；
+// 睡觉/生病/饿/脏/难过/困（expression 非 Normal/Happy）一律不触发。
+- (void)maybeIdleAct {
+    if (self.expression != LCPetExprNormal && self.expression != LCPetExprHappy) return;
+    if (![_stateKey isEqualToString:@"idle"]) return;
+    if (NSDate.date.timeIntervalSince1970 < _poseUntil) return; // 一次性动作播放中
+    if (LCPetManager.shared.panelOpen) return;
+    UIView *overlay = self.superview;
+    if (!overlay || overlay.hidden || !self.window) return;
+    if ([[overlay valueForKey:@"docked"] boolValue]) return; // 靠边半隐藏时别演
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    BOOL happy = self.expression == LCPetExprHappy;
+    // 加权随机：心情好多挥爪/跳，心情一般多张望/哈欠；同一动作不连着来两次
+    NSArray *acts = @[@"stand", @"wave", @"bark", @"jump", @"look", @"yawn"];
+    int weights[6] = {3, happy ? 4 : 2, happy ? 3 : 2, happy ? 4 : 1,
+                      happy ? 2 : 4, happy ? 1 : 3};
+    int total = 0;
+    for (int i = 0; i < 6; i++) if (![acts[i] isEqualToString:_lastIdleAct]) total += weights[i];
+    int roll = (int)arc4random_uniform((uint32_t)total), pick = 0;
+    for (int i = 0; i < 6; i++) {
+        if ([acts[i] isEqualToString:_lastIdleAct]) continue;
+        if (roll < weights[i]) { pick = i; break; }
+        roll -= weights[i];
+    }
+    NSString *act = acts[pick];
+    BOOL ok = NO;
+    NSString *line = nil;
+    int lineChance = 15; // 台词低频，别吵
+    if ([act isEqualToString:@"stand"]) {
+        ok = [self playAnim:@"stand" from:0 to:1 fps:8 loop:NO pingPong:NO then:nil];
+        line = @"活动活动~";
+    } else if ([act isEqualToString:@"wave"]) {
+        // wave 段 64 帧：前段挥爪（与摸摸截短段一致）
+        ok = [self playAnim:@"wave" from:0 to:0.375 fps:8 loop:NO pingPong:NO then:nil];
+        line = @"嘿嘿~"; lineChance = 20;
+    } else if ([act isEqualToString:@"bark"]) {
+        // wave 中段张嘴汪汪两次
+        ok = [self playAnim:@"wave" from:0.375 to:0.625 fps:8 loop:NO pingPong:NO then:nil];
+        line = @"汪！"; lineChance = 50;
+    } else if ([act isEqualToString:@"jump"]) {
+        // wave 后段跳起落地
+        ok = [self playAnim:@"wave" from:0.625 to:1 fps:8 loop:NO pingPong:NO then:nil];
+        line = @"蹦！"; lineChance = 20;
+    } else if ([act isEqualToString:@"look"]) {
+        // idle 中段慢速往返，像转头张望
+        ok = [self playAnim:@"idle" from:0.35 to:0.6 fps:6 loop:NO pingPong:YES then:nil];
+        line = @"嗯？那边有什么？";
+    } else { // yawn：sleep 前段哈欠部分往返播，不趴下睡着
+        ok = [self playAnim:@"sleep" from:0 to:0.22 fps:7 loop:NO pingPong:YES then:nil];
+        line = @"伸个懒腰~"; lineChance = 40;
+    }
+    if (!ok) { // 帧缺失：退回旧的静态 pose 轮换，别傻坐着
+        NSArray *poses = @[@"sit", @"stand", @"sit", @"bark", @"stand", @"wave"];
+        _idlePose = poses[arc4random_uniform((uint32_t)poses.count)];
+        _stateKey = nil;
+        [self updateShibaLayers];
+        return;
+    }
+    _lastIdleAct = act;
+    if (line && self.bubbleHandler &&
+        (int)arc4random_uniform(100) < lineChance)
+        self.bubbleHandler(line);
+}
 - (void)showPose:(NSString *)name seconds:(double)sec {
-    // 一次性动作优先播帧动画，播完自动回状态动画；帧缺失回退静态 pose
-    NSDictionary *animForPose = @{
-        @"wave": @"wave", @"jump": @"wave", @"bark": @"wave",
-        @"frisbee": @"wave", @"eat": @"eat", @"snack": @"eat",
-        @"bath": @"bath", @"sick": @"sick",
-    };
-    NSString *anim = animForPose[name];
-    if (anim && [self playAnim:anim loop:NO]) return;
+    // 一次性动作：intro 段一次 + 尾段有限循环，播完回状态动画；帧缺失回退静态 pose
+    __strong LCPetView *strongSelf = self;
+    if ([name isEqualToString:@"eat"] || [name isEqualToString:@"snack"]) {
+        // 坐下+食盆段一次 → 咀嚼尾段往返约 3 秒 → 回 idle
+        BOOL ok = [self playAnim:@"eat" from:0 to:0.5 fps:8 loop:NO pingPong:NO then:^{
+            if ([strongSelf playAnim:@"eat" from:0.5 to:1 fps:8 loop:YES pingPong:YES then:nil]) {
+                strongSelf->_poseUntil = NSDate.date.timeIntervalSince1970 + 3;
+                NSUInteger gen = strongSelf->_animGen;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (strongSelf->_animGen != gen) return;
+                    strongSelf->_poseUntil = 0;
+                    strongSelf->_stateKey = nil;
+                    [strongSelf updateShibaLayers];
+                });
+            }
+        }];
+        if (ok) return;
+    } else if ([name isEqualToString:@"bath"]) {
+        // 入浴段一次 → 扑水段播一遍 → 回 idle（不整段循环）
+        BOOL ok = [self playAnim:@"bath" from:0 to:0.35 fps:8 loop:NO pingPong:NO then:^{
+            [strongSelf playAnim:@"bath" from:0.35 to:1 fps:8 loop:NO pingPong:NO then:nil];
+        }];
+        if (ok) return;
+    } else if ([name isEqualToString:@"sick"]) {
+        // 已在生病状态循环就别重播趴下段；否则只播尾段弱动
+        if ([_stateKey isEqualToString:@"sick"]) return;
+        if ([self playAnim:@"sick" from:0.55 to:1 fps:4 loop:NO pingPong:YES then:nil]) return;
+    } else {
+        NSDictionary *animForPose = @{
+            @"wave": @"wave", @"jump": @"wave", @"bark": @"wave", @"frisbee": @"wave",
+        };
+        NSString *anim = animForPose[name];
+        if (anim) {
+            // wave 整段 8 秒太长，截到约 3 秒（24 帧）
+            NSArray *frames = [self framesForAnim:anim];
+            double to = frames ? MIN(1.0, 24.0 / frames.count) : 1;
+            if ([self playAnim:anim from:0 to:to fps:8 loop:NO pingPong:NO then:nil]) return;
+        }
+    }
     UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:name]];
     if (!img) return;
     [self stopAnim];
     _poseView.image = img;
     _poseView.hidden = NO;
     _poseUntil = NSDate.date.timeIntervalSince1970 + sec;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((sec + 0.05) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (NSDate.date.timeIntervalSince1970 >= strongSelf->_poseUntil)
+            [strongSelf updateShibaLayers];
+    });
 }
 - (NSString *)poseForExpression {
     switch (self.expression) {
@@ -459,29 +579,55 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         default: return _idlePose ?: @"sit";
     }
 }
-- (NSString *)stateAnim {
+// 状态动画：intro 只播一次，之后只循环尾段（睡觉不再反复打哈欠趴下）。
+// dirty 不借 sick 动画（脏≠病），走静态 sad；tired 未睡不躺下，走 idle。
+- (NSString *)desiredStateKey {
     switch (self.expression) {
-        case LCPetExprSleeping: case LCPetExprTired: return @"sleep";
-        case LCPetExprSick: case LCPetExprSad: case LCPetExprDirty:
-            return @"sick";
-        case LCPetExprNormal: case LCPetExprHappy: return @"idle";
-        default: return nil; // 饿走静态 pose（无对应帧动画）
+        case LCPetExprEgg: return @"egg";
+        case LCPetExprSleeping: return @"sleep";
+        case LCPetExprSick: case LCPetExprSad: return @"sick";
+        case LCPetExprHungry: return @"hungry";
+        case LCPetExprDirty: return @"dirty";
+        default: return @"idle"; // Normal/Happy/Tired
     }
 }
 - (void)updateShibaLayers {
     BOOL show = [self isShibaImage];
     _poseView.hidden = !show;
     if (!show) { [self stopAnim]; return; }
-    if (NSDate.date.timeIntervalSince1970 >= _poseUntil) {
-        NSString *anim = [self stateAnim];
-        if (!anim || ![self playAnim:anim loop:YES]) {
-            // 帧缺失回退现有静态 pose 逻辑
-            [self stopAnim];
-            NSString *p = [self poseForExpression];
-            UIImage *img = [LCPetView imageFromAsset:
-                [@"pose_" stringByAppendingString:p]];
-            if (img) _poseView.image = img;
-        }
+    // 一次性动作播放中不被状态刷新打断（睡着被喂食等播完再切新状态）
+    if (NSDate.date.timeIntervalSince1970 < _poseUntil) return;
+    NSString *key = [self desiredStateKey];
+    if ([key isEqualToString:_stateKey]) return; // 已在该状态，别重启 intro
+    _stateKey = key;
+    __strong LCPetView *strongSelf = self;
+    BOOL ok = NO;
+    if ([key isEqualToString:@"sleep"]) {
+        // 打哈欠趴下（前 60%）一次 → 尾段呼吸慢速往返循环；唤醒时 key 变 idle 自动切回
+        ok = [self playAnim:@"sleep" from:0 to:0.6 fps:8 loop:NO pingPong:NO then:^{
+            if (![[strongSelf desiredStateKey] isEqualToString:@"sleep"]) {
+                strongSelf->_stateKey = nil; [strongSelf updateShibaLayers]; return;
+            }
+            [strongSelf playAnim:@"sleep" from:0.6 to:1 fps:4 loop:YES pingPong:YES then:nil];
+        }];
+    } else if ([key isEqualToString:@"sick"]) {
+        ok = [self playAnim:@"sick" from:0 to:0.55 fps:6 loop:NO pingPong:NO then:^{
+            if (![[strongSelf desiredStateKey] isEqualToString:@"sick"]) {
+                strongSelf->_stateKey = nil; [strongSelf updateShibaLayers]; return;
+            }
+            [strongSelf playAnim:@"sick" from:0.55 to:1 fps:4 loop:YES pingPong:YES then:nil];
+        }];
+    } else if ([key isEqualToString:@"idle"]) {
+        ok = [self playAnim:@"idle" from:0 to:1 fps:8 loop:YES pingPong:YES then:nil];
+    }
+    if (!ok) { // 无帧动画（饿/脏或帧缺失）：静态 pose 兜底
+        [self stopAnim];
+        _stateKey = key; // stopAnim 清了 key，恢复防每秒重载静态图
+        NSString *p = [self poseForExpression];
+        UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:p]];
+        if (img) { _poseView.image = img; _poseView.hidden = NO; }
+        else if (![key isEqualToString:@"idle"]) // 静态图也缺：退回 idle 帧
+            [self playAnim:@"idle" from:0 to:1 fps:8 loop:YES pingPong:YES then:nil];
     }
     [self setNeedsLayout];
 }
@@ -1020,6 +1166,12 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     [_hopTimer invalidate];
     _hopTimer = [NSTimer scheduledTimerWithTimeInterval:9.0 target:self
         selector:@selector(maybeHop) userInfo:nil repeats:YES];
+    // 待机自主小动作（站/挥爪/汪汪/跳/张望/哈欠），台词走气泡
+    __weak LCPetOverlayView *weakSelf = self;
+    self.petView.bubbleHandler = ^(NSString *text) {
+        [weakSelf showBubble:text seconds:1.8];
+    };
+    [self.petView startShibaIdle];
 }
 - (void)blink {
     if (self.petView.expression == LCPetExprSleeping) return;
@@ -1640,14 +1792,16 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (void)closePanel {
     LCPetManager.shared.panelOpen = NO;
-    LCPetManager.shared.overlay.hidden = NO;
+    LCPetManager.shared.overlay.hidden =
+        LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly;
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     if (self.isBeingDismissed) {
         LCPetManager.shared.panelOpen = NO;
-        LCPetManager.shared.overlay.hidden = NO;
+        LCPetManager.shared.overlay.hidden =
+        LCPetManager.shared.isGuest && LCPetManager.shared.desktopOnly;
     }
 }
 @end
@@ -1700,6 +1854,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     LCPetNotificationDelegate *_notifDelegate;
     LCPetNeed _lastNeed;
     BOOL _started;
+    BOOL _saveLoaded; // 读档完成前 overlay 一律隐藏，防闪现/蛋闪现
 }
 + (instancetype)shared {
     static LCPetManager *m;
@@ -1717,6 +1872,20 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         _isGuest = LCPetIsGuestProcess();
     }
     return self;
+}
+
+// 同步只读存档（不结算不写回）：创建 overlay 前先拿到 desktopOnly/stage/petScale，
+// 避免先显示后读档——guest 里闪现宠物、初始默认蛋阶段闪现一颗蛋。
+- (void)peekSave {
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:LCPetSavePath()];
+    if (![dict isKindOfClass:NSDictionary.class]) return;
+    if (dict[@"desktopOnly"]) _desktopOnly = [dict[@"desktopOnly"] boolValue];
+    if (dict[@"petScale"]) _petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
+    if (dict[@"stage"]) { // 存档确实有阶段才采用；新档保持默认蛋
+        LCPetState st;
+        LCPetStateFromDict(&st, dict, (LCPetTime)NSDate.date.timeIntervalSince1970);
+        _state = st;
+    }
 }
 
 // 锁内：读档 → 结算 → 执行 block → 原子写回。防本体/guest 双进程重复衰减。
@@ -1765,6 +1934,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         self.desktopOnly = [dict[@"desktopOnly"] boolValue];
     _skin = LCPetSkinShiba; // 只保留柴犬形象；用 ivar 避免触发 setSkin 递归
     if (dict[@"petScale"]) self.petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
+    _saveLoaded = YES;
     [self.overlay refreshFromState:&s];
   } @catch (NSException *e) {
     NSLog(@"[LCPet] update failed: %@ %@", e.name, e.reason);
@@ -1778,20 +1948,23 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (_started) return;
     _started = YES;
     LCPetLog(@"start-begin");
+    [self peekSave]; // 先读 desktopOnly/stage，再决定显不显示、显示什么
     self.overlay = [[LCPetOverlayView alloc] initWithFrame:CGRectMake(0, 0, 160, 150)];
-    [self ensureOverlay];
-    LCPetLog(@"overlay-first");
+    self.overlay.hidden = YES; // 读档刷新完成前绝不露面
+    LCPetState peeked = self.state;
+    [self.overlay refreshFromState:&peeked]; // 蛋只在存档确实是蛋阶段才画
     [self updateOffline:YES block:nil];
     LCPetLog(@"save-loaded");
     LCPetState initial = self.state;
     [self.overlay refreshFromState:&initial]; // 同步已保存的形象与表情
-    [self ensureOverlay];
+    [self ensureOverlay]; // guest+仅桌面时内部守卫，永不 attach/显示
     LCPetLog(@"overlay-ensured");
     LCPetLog(@"before-idle");
     @try { [self.overlay startIdle]; } @catch (NSException *e) { LCPetLog(@"idle-exception"); }
     LCPetLog(@"idle-started");
     LCPetState s = self.state;
-    if (s.stage == LCPetStageEgg)
+    if (self.isGuest && self.desktopOnly) { /* App 内不出现 */ }
+    else if (s.stage == LCPetStageEgg)
         [self.overlay showBubble:@"点点我，孵化吧！" seconds:3];
     else if (s.critical)
         [self.overlay showBubble:@"我有点撑不住…救救我" seconds:3.5];
@@ -1859,6 +2032,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (void)ensureOverlay {
     if (!self.overlay) return;
+    if (!_saveLoaded) [self peekSave];
+    if (self.isGuest && self.desktopOnly) {
+        // 仅桌面显示：guest 从不 attach/显示（全路径守卫，杜绝闪现）
+        self.overlay.hidden = YES;
+        [self.overlay removeFromSuperview];
+        if (self.petWindow) self.petWindow.hidden = YES;
+        return;
+    }
     UIWindow *hostWin = LCPetKeyWindow();
     UIView *host = hostWin;
     if (!host) {
@@ -1898,7 +2079,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
     if (self.overlay.scale != self.petScale) [self.overlay applyScale:self.petScale];
     self.overlay.alpha = MAX(self.overlay.alpha, 0.85);
-    if (!self.panelOpen) self.overlay.hidden = NO;
+    // 读档完成前保持隐藏，刷新后再由 ensure/claim 决定显示
+    self.overlay.hidden = !_saveLoaded || self.panelOpen;
 }
 
 - (void)onTick {
@@ -1911,11 +2093,16 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)onClaimTick {
     static BOOL loggedClaim = NO;
     if (!loggedClaim) { loggedClaim = YES; LCPetLog(@"claim-tick-first"); }
-    [self ensureOverlay];
+    if (self.isGuest) { // 跟上宿主改的 desktopOnly 开关（只读这一项，不动 state）
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:LCPetSavePath()];
+        if (d[@"desktopOnly"]) _desktopOnly = [d[@"desktopOnly"] boolValue];
+    }
     if (self.desktopOnly && self.isGuest) {
-        self.overlay.hidden = YES; // 仅桌面显示：App 内不出现、不认领
+        self.overlay.hidden = YES; // 仅桌面显示：App 内不出现、不认领（守卫在 attach 前）
+        [self.overlay removeFromSuperview];
         return;
     }
+    [self ensureOverlay];
     if (self.isGuest) {
         // guest 认领：写心跳，本体见新鲜心跳自动隐藏自己的宠物
         NSDictionary *claim = @{@"ts": @(NSDate.date.timeIntervalSince1970),
@@ -1942,7 +2129,12 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
 }
 - (void)onBecomeActive {
-    [self updateOffline:YES block:nil];
+    [self updateOffline:YES block:nil]; // 先读档（含 desktopOnly）再决定显示
+    if (self.isGuest && self.desktopOnly) {
+        self.overlay.hidden = YES;
+        [self.overlay removeFromSuperview];
+        return;
+    }
     [self ensureOverlay];
     if (!self.isGuest) [self scheduleNotifications];
     LCPetNeed need = LCPetCurrentNeed(&_state);
