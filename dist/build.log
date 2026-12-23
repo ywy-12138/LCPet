@@ -1,32 +1,32 @@
-LCPet.m:293:53: warning: 'windows' is deprecated: first deprecated in iOS 15.0 - Use UIWindowScene.windows on a relevant window scene instead [-Wdeprecated-declarations]
-  293 |     if (!win) win = UIApplication.sharedApplication.windows.firstObject;
+LCPet.m:297:53: warning: 'windows' is deprecated: first deprecated in iOS 15.0 - Use UIWindowScene.windows on a relevant window scene instead [-Wdeprecated-declarations]
+  297 |     if (!win) win = UIApplication.sharedApplication.windows.firstObject;
       |                                                     ^
 /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:109:62: note: 'windows' has been explicitly marked deprecated here
   109 | @property(nonatomic,readonly) NSArray<__kindof UIWindow *>  *windows API_DEPRECATED("Use UIWindowScene.windows on a relevant window scene instead", ios(2.0, 15.0), visionos(1.0, 1.0)) API_UNAVAILABLE(watchos);
       |                                                              ^
-LCPet.m:304:57: warning: 'windows' is deprecated: first deprecated in iOS 15.0 - Use UIWindowScene.windows on a relevant window scene instead [-Wdeprecated-declarations]
-  304 |     for (UIWindow *w in UIApplication.sharedApplication.windows)
+LCPet.m:308:57: warning: 'windows' is deprecated: first deprecated in iOS 15.0 - Use UIWindowScene.windows on a relevant window scene instead [-Wdeprecated-declarations]
+  308 |     for (UIWindow *w in UIApplication.sharedApplication.windows)
       |                                                         ^
 /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:109:62: note: 'windows' has been explicitly marked deprecated here
   109 | @property(nonatomic,readonly) NSArray<__kindof UIWindow *>  *windows API_DEPRECATED("Use UIWindowScene.windows on a relevant window scene instead", ios(2.0, 15.0), visionos(1.0, 1.0)) API_UNAVAILABLE(watchos);
       |                                                              ^
-LCPet.m:654:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
-  654 |                        dispatch_get_main_queue(), loop);
+LCPet.m:682:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+  682 |                        dispatch_get_main_queue(), loop);
       |                                                   ^~~~
-LCPet.m:649:5: note: block will be retained by the captured object
-  649 |     loop = ^{
+LCPet.m:675:5: note: block will be retained by the captured object
+  675 |     loop = ^{
       |     ^~~~
-LCPet.m:2307:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2307 |                        dispatch_get_main_queue(), claimLoop);
+LCPet.m:2446:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2446 |                        dispatch_get_main_queue(), claimLoop);
       |                                                   ^~~~~~~~~
-LCPet.m:2304:5: note: block will be retained by the captured object
- 2304 |     claimLoop = ^{
+LCPet.m:2443:5: note: block will be retained by the captured object
+ 2443 |     claimLoop = ^{
       |     ^~~~~~~~~
-LCPet.m:2316:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2316 |                        dispatch_get_main_queue(), tickLoop);
+LCPet.m:2455:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2455 |                        dispatch_get_main_queue(), tickLoop);
       |                                                   ^~~~~~~~
-LCPet.m:2313:5: note: block will be retained by the captured object
- 2313 |     tickLoop = ^{
+LCPet.m:2452:5: note: block will be retained by the captured object
+ 2452 |     tickLoop = ^{
       |     ^~~~~~~~
 5 warnings generated.
 LCPet.dylib: Mach-O 64-bit dynamically linked shared library arm64
