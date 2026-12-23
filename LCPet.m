@@ -1503,22 +1503,52 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [strongSelf scheduleWalk];
         });
 }
-// 通用 iOS 图标网格近似几何（估算）：4列x6行，按屏幕宽算列距、
-// 首行约在屏高15%处、行距约屏宽24%，底部留出 Dock 区不去。
-// 对不准时宠物站在槽位顶部附近，视觉仍自然。
+// 桌面图标精确布局（用户授权写入）：iPhone 竖屏 4列x6行，各机型
+// iconSize/sideInset/firstRowTop/rowPitch 实测值，按屏幕尺寸查表；
+// 未知机型取宽度最近的机型按 across/down 缩放（同 personal 逻辑）。
+typedef struct { double w, h, iconSize, sideInset, firstRowTop, rowPitch; } LCPetIconLayout;
+static const LCPetIconLayout kLCPetIconLayouts[] = {
+    {375, 667, 60, 28.00, 30,  86.00}, // SE 2/3
+    {375, 812, 64, 24.67, 67,  95.00}, // 11 Pro, 12/13 mini
+    {390, 844, 64, 28.00, 67,  98.00}, // 12/13/14/16e/17e, 12/13 Pro
+    {393, 852, 64, 28.17, 80,  98.67}, // 14 Pro, 15, 15 Pro, 16
+    {402, 874, 64, 30.17, 90, 100.33}, // 16 Pro, 17, 17 Pro
+    {414, 896, 64, 33.00, 70, 102.50}, // 11, 11 Pro Max
+    {420, 912, 68, 30.67, 96, 104.67}, // Air
+    {428, 926, 68, 32.17, 72, 106.33}, // 12/13 Pro Max, 14 Plus
+    {430, 932, 68, 33.00, 84, 106.67}, // 14 Pro Max, 15 Plus/Pro Max, 16 Plus
+    {440, 956, 68, 35.00, 94, 108.67}, // 16/17 Pro Max
+};
+- (LCPetIconLayout)iconLayout {
+    CGSize s = UIScreen.mainScreen.bounds.size;
+    double w = MIN(s.width, s.height), h = MAX(s.width, s.height);
+    const LCPetIconLayout *best = &kLCPetIconLayouts[0];
+    for (NSUInteger i = 0; i < sizeof(kLCPetIconLayouts) / sizeof(kLCPetIconLayouts[0]); i++) {
+        const LCPetIconLayout *l = &kLCPetIconLayouts[i];
+        if (fabs(l->w - w) < 0.5 && fabs(l->h - h) < 0.5) return *l;
+        if (fabs(l->w - w) < fabs(best->w - w)) best = l;
+    }
+    double across = w / best->w, down = h / best->h;
+    LCPetIconLayout l = *best;
+    l.iconSize *= MIN(across, down);
+    l.sideInset *= across;
+    l.firstRowTop *= down;
+    l.rowPitch *= down;
+    return l;
+}
 - (CGPoint)iconSlotCenterCol:(NSInteger)c row:(NSInteger)r {
     CGRect host = self.superview.bounds;
-    CGFloat marginX = host.size.width * 0.07;
-    CGFloat colW = (host.size.width - marginX * 2) / 4.0;
-    CGFloat rowH = host.size.width * 0.24;
-    return CGPointMake(marginX + colW * (c + 0.5),
-                       host.size.height * 0.15 + rowH * r);
+    LCPetIconLayout l = [self iconLayout];
+    double colPitch = (host.size.width - l.sideInset * 2 - l.iconSize) / 3.0;
+    return CGPointMake(l.sideInset + l.iconSize / 2 + colPitch * c,
+                       l.firstRowTop + l.iconSize / 2 + l.rowPitch * r);
 }
 - (CGPoint)overlayCenterStandingOnSlotCol:(NSInteger)c row:(NSInteger)r {
     CGPoint slot = [self iconSlotCenterCol:c row:r];
+    LCPetIconLayout l = [self iconLayout];
     CGFloat sc = MAX(0.6, self.scale);
-    // petView 底边在 overlay 中心下方约65*scale，图标半高约30，轻压6pt
-    return CGPointMake(slot.x, slot.y - 30 - 65 * sc + 6);
+    // petView 底边在 overlay 中心下方约65*scale，站图标顶轻压6pt
+    return CGPointMake(slot.x, slot.y - l.iconSize / 2 - 65 * sc + 6);
 }
 - (void)nearestSlotCol:(NSInteger *)oc row:(NSInteger *)orr {
     CGFloat best = 1e9; *oc = 0; *orr = 0;
