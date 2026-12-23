@@ -16,17 +16,17 @@ LCPet.m:654:51: warning: capturing 'loop' strongly in this block is likely to le
 LCPet.m:649:5: note: block will be retained by the captured object
   649 |     loop = ^{
       |     ^~~~
-LCPet.m:2320:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2320 |                        dispatch_get_main_queue(), claimLoop);
+LCPet.m:2307:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2307 |                        dispatch_get_main_queue(), claimLoop);
       |                                                   ^~~~~~~~~
-LCPet.m:2317:5: note: block will be retained by the captured object
- 2317 |     claimLoop = ^{
+LCPet.m:2304:5: note: block will be retained by the captured object
+ 2304 |     claimLoop = ^{
       |     ^~~~~~~~~
-LCPet.m:2329:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2329 |                        dispatch_get_main_queue(), tickLoop);
+LCPet.m:2316:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2316 |                        dispatch_get_main_queue(), tickLoop);
       |                                                   ^~~~~~~~
-LCPet.m:2326:5: note: block will be retained by the captured object
- 2326 |     tickLoop = ^{
+LCPet.m:2313:5: note: block will be retained by the captured object
+ 2313 |     tickLoop = ^{
       |     ^~~~~~~~
 5 warnings generated.
 LCPet.dylib: Mach-O 64-bit dynamically linked shared library arm64
