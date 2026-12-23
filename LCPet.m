@@ -312,16 +312,20 @@ static UIWindow *LCPetKeyWindow(void) {
 // 类名含 LCTabView/LiveContainerSwiftUI。经典模式 guest 在主进程跑、
 // isLiveProcess=false、信号可能全像本体，所以 desktopOnly 时只有确认
 // 当前 key window 是 LC 主页才显示，认不出就隐藏（宁可桌面晚1秒）。
+static BOOL LCPetVCVisible(UIViewController *vc) {
+    UIView *v = vc.viewIfLoaded;
+    return v && !v.hidden && v.alpha > 0.01 && v.window != nil && !vc.isBeingDismissed;
+}
 static void LCPetCollectVCNames(UIViewController *vc, NSMutableArray *out, int depth) {
     if (!vc || depth > 6) return;
     [out addObject:NSStringFromClass(vc.class) ?: @"?"];
     for (UIViewController *c in vc.childViewControllers)
-        LCPetCollectVCNames(c, out, depth + 1);
+        if (LCPetVCVisible(c)) LCPetCollectVCNames(c, out, depth + 1);
     if ([vc isKindOfClass:UINavigationController.class])
         LCPetCollectVCNames(((UINavigationController *)vc).visibleViewController, out, depth + 1);
     if ([vc isKindOfClass:UITabBarController.class])
         LCPetCollectVCNames(((UITabBarController *)vc).selectedViewController, out, depth + 1);
-    if (vc.presentedViewController)
+    if (vc.presentedViewController && LCPetVCVisible(vc.presentedViewController))
         LCPetCollectVCNames(vc.presentedViewController, out, depth + 1);
 }
 static UIWindow *LCPetHomeWindow(void) {
@@ -349,8 +353,8 @@ static UIWindow *LCPetHomeWindow(void) {
                     [n containsString:@"LiveContainerSwiftUI"] || [n containsString:@"LCSettingsView"] ||
                     [n containsString:@"LCTweaksView"] || [n containsString:@"LCSourcesView"]) home = YES;
             }
-            if (home && !guestScene && !found) found = w;
-            if (home && !guestScene && w.isKeyWindow) found = w;
+            if (home && !found) found = w; (void)guestScene;
+            if (home && w.isKeyWindow) found = w;
         }
     }
     static NSString *lastChain;
@@ -361,7 +365,35 @@ static UIWindow *LCPetHomeWindow(void) {
     }
     return found;
 }
-static BOOL LCPetIsLCHomeVisible(void) { return LCPetHomeWindow() != nil; }
+static BOOL LCPetIsLCHomeVisible(void) {
+    // 回桌面不恢复根因：guest 的 AppScene VC 常驻主页链里（关掉App才消失），
+    // 旧逻辑 home&&!guestScene 永远否决。改看最前可见窗口：guest 前台时
+    // guest 窗口在最前；回桌面主页窗口在最前（或为 key），即算主页可见。
+    UIWindow *home = LCPetHomeWindow();
+    if (!home) return NO;
+    if (home.isKeyWindow && !home.hidden) return YES;
+    UIWindow *front = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows)
+            if (w.windowLevel == UIWindowLevelNormal && !w.hidden && w.alpha > 0.01 &&
+                ![NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"])
+                front = w; // windows 后到前排序，最后一个是最前
+    }
+    if (front == home) return YES;
+    // 同窗口经典模式：guest 以 presented/child 盖在主页上，链里可见 AppScene 才算在App内
+    if (front) {
+        NSMutableArray *chain = [NSMutableArray array];
+        LCPetCollectVCNames(front.rootViewController, chain, 0);
+        BOOL hasHome = NO, hasGuest = NO;
+        for (NSString *n in chain) {
+            if ([n containsString:@"LCTabView"] || [n containsString:@"LiveContainerSwiftUI"]) hasHome = YES;
+            if ([n containsString:@"AppScene"] || [n containsString:@"Multitask"]) hasGuest = YES;
+        }
+        if (hasHome && !hasGuest) return YES;
+    }
+    return NO;
+}
 
 #pragma mark - 程序绘制的原创小宠物（无版权素材）
 
@@ -1784,7 +1816,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         initWithTarget:self action:@selector(rename)]];
     y += 40;
     _subLabel = [self labelAt:CGRectMake(x, y, cw, 22) size:14 bold:NO in:scroll];
-    _subLabel.textColor = UIColor.secondaryLabelColor;
+    _subLabel.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1];
     y += 30;
     _needLabel = [self labelAt:CGRectMake(x, y, cw, 26) size:16 bold:YES in:scroll];
     _needLabel.textColor = [UIColor colorWithRed:0.75 green:0.35 blue:0.15 alpha:1];
@@ -1851,7 +1883,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     y += 34;
     UILabel *notifHint = [self labelAt:CGRectMake(x, y, cw, 40) size:13 bold:NO in:scroll];
     notifHint.numberOfLines = 2;
-    notifHint.textColor = UIColor.secondaryLabelColor;
+    notifHint.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1]; // 面板恒浅底，不能用 secondaryLabel（深色模式近白看不见）
     notifHint.text = @"饿了、脏了、困了或生病时提醒你。通知挂在 LiveContainer 名下，"
                      @"免打扰 23:00–08:00，每天最多 3 条。";
     y += 48;
@@ -1864,7 +1896,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     y += 34;
     UILabel *deskHint = [self labelAt:CGRectMake(x, y, cw, 40) size:13 bold:NO in:scroll];
     deskHint.numberOfLines = 2;
-    deskHint.textColor = UIColor.secondaryLabelColor;
+    deskHint.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1];
     deskHint.text = @"开启后宠物只待在 LiveContainer 桌面，打开 App 时不再跟进去，桌面和 App 里只会有一只。";
     y += 48;
     UIButton *test = [self actionButton:@"发送测试通知（3 秒后）"
@@ -2345,12 +2377,13 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
     }
-    UIWindow *hostWin = self.desktopOnly ? (LCPetHomeWindow() ?: LCPetKeyWindow()) : LCPetKeyWindow();
+    UIWindow *hostWin = self.desktopOnly ? nil : LCPetKeyWindow(); // 仅桌面走独立高层窗口，显隐由主页可见判定控制，不被guest窗口遮挡埋掉
     UIView *host = hostWin;
     if (!host) {
+        if (self.petWindow && !self.petWindow.windowScene) self.petWindow = nil; // scene已断开重建
         if (!self.petWindow) {
-            UIWindowScene *scene = nil;
-            for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
+            UIWindowScene *scene = LCPetHomeWindow().windowScene;
+            for (UIScene *sc in scene ? @[] : UIApplication.sharedApplication.connectedScenes)
                 if ([sc isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)sc; break; }
             self.petWindow = scene ? [[LCPetWindow alloc] initWithWindowScene:scene]
                                    : [[LCPetWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
