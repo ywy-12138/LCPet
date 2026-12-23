@@ -419,6 +419,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)finishRestore; // 首次读档恢复状态：直接进尾段 loop，不播 intro
 - (BOOL)playWalkFacingLeft:(BOOL)left; // 漫步：anim_walk 循环，缺失 stand+位移兜底
 - (void)endWalkAndSit; // 漫步结束/被打断：恢复朝向，回 idle 坐好
+- (BOOL)playIconSleep; // 图标上趴睡：sleep 尾段呼吸 loop
 @property (nonatomic, readonly) BOOL isIdleState;
 @property (nonatomic, copy) void (^bubbleHandler)(NSString *text); // 自主动作偶尔配台词
 @end
@@ -586,6 +587,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         return YES;
     // 素材未到：stand 帧往返 + overlay 位移，看起来像小步挪过去
     return [self playAnim:@"stand" from:0 to:1 fps:10 loop:YES pingPong:YES then:nil];
+}
+- (BOOL)playIconSleep {
+    _poseUntil = NSDate.date.timeIntervalSince1970 + 120;
+    return [self playAnim:@"sleep" from:0.82 to:1 fps:4 loop:YES pingPong:YES then:nil];
 }
 - (void)endWalkAndSit {
     _poseView.transform = CGAffineTransformIdentity;
@@ -1378,7 +1383,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSTimer *_bubbleTimer, *_blinkTimer, *_hopTimer, *_peekTimer;
     CGPoint _panStartCenter; CGPoint _panStartTranslation;
     BOOL _dragging; NSTimeInterval _lastHeartAt; int _tapStreak;
-    BOOL _walking; BOOL _walkScheduled;
+    BOOL _walking; BOOL _walkScheduled; NSUInteger _iconGen;
     NSTimeInterval _lastTapAt;
     BOOL _idleStarted;
 }
@@ -1498,6 +1503,68 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [strongSelf scheduleWalk];
         });
 }
+// 通用 iOS 图标网格近似几何（估算）：4列x6行，按屏幕宽算列距、
+// 首行约在屏高15%处、行距约屏宽24%，底部留出 Dock 区不去。
+// 对不准时宠物站在槽位顶部附近，视觉仍自然。
+- (CGPoint)iconSlotCenterCol:(NSInteger)c row:(NSInteger)r {
+    CGRect host = self.superview.bounds;
+    CGFloat marginX = host.size.width * 0.07;
+    CGFloat colW = (host.size.width - marginX * 2) / 4.0;
+    CGFloat rowH = host.size.width * 0.24;
+    return CGPointMake(marginX + colW * (c + 0.5),
+                       host.size.height * 0.15 + rowH * r);
+}
+- (CGPoint)overlayCenterStandingOnSlotCol:(NSInteger)c row:(NSInteger)r {
+    CGPoint slot = [self iconSlotCenterCol:c row:r];
+    CGFloat sc = MAX(0.6, self.scale);
+    // petView 底边在 overlay 中心下方约65*scale，图标半高约30，轻压6pt
+    return CGPointMake(slot.x, slot.y - 30 - 65 * sc + 6);
+}
+- (void)nearestSlotCol:(NSInteger *)oc row:(NSInteger *)orr {
+    CGFloat best = 1e9; *oc = 0; *orr = 0;
+    for (NSInteger r = 0; r < 6; r++) for (NSInteger c = 0; c < 4; c++) {
+        CGPoint t = [self overlayCenterStandingOnSlotCol:c row:r];
+        CGFloat d = hypot(t.x - self.center.x, t.y - self.center.y);
+        if (d < best) { best = d; *oc = c; *orr = r; }
+    }
+}
+- (BOOL)iconPlayGuardOK {
+    return !self.hidden && self.superview && !self.docked && !_dragging &&
+        !LCPetManager.shared.panelOpen && !LCPetManager.shared.desktopOnlyHidesPet &&
+        UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+}
+// 抛物线跳到目标点，落点 squash；gen 作废被触摸打断的序列
+- (void)hopToPoint:(CGPoint)target gen:(NSUInteger)gen done:(void (^)(void))done {
+    CGPoint from = self.center;
+    BOOL left = target.x < from.x;
+    [self.petView playWalkFacingLeft:left];
+    CAKeyframeAnimation *anim = [CAKeyframeAnimation animationWithKeyPath:@"position"];
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, from.x, from.y);
+    CGFloat lift = MAX(36, hypot(target.x - from.x, target.y - from.y) * 0.45);
+    CGPathAddQuadCurveToPoint(path, NULL, (from.x + target.x) / 2,
+                              MIN(from.y, target.y) - lift, target.x, target.y);
+    anim.path = path; CGPathRelease(path);
+    anim.duration = 0.55;
+    anim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [self.layer addAnimation:anim forKey:@"iconHop"];
+    self.center = target;
+    __weak LCPetOverlayView *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.56 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCPetOverlayView *st = weakSelf;
+        if (!st || st->_iconGen != gen || !st->_walking) return;
+        [st squash:1.14 scaleY:0.84 rotation:0]; // 落点压一下
+        if (done) done();
+    });
+}
+- (void)finishIconPlay:(NSUInteger)gen {
+    if (_iconGen != gen) return;
+    _walking = NO;
+    self.petView.layer.mask = nil;
+    self.petView.transform = CGAffineTransformIdentity;
+    [self.petView endWalkAndSit];
+}
 - (void)maybeWalk {
     if (_walking || _dragging || self.docked || self.hidden || !self.superview) return;
     if (LCPetManager.shared.panelOpen || LCPetManager.shared.desktopOnlyHidesPet) return;
@@ -1506,38 +1573,116 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         self.petView.expression != LCPetExprHappy) return;
     if (!self.petView.isIdleState) return;
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-    if (LCPetIsNight() && arc4random_uniform(2)) return; // 夜里少走动
+    if (LCPetIsNight() && arc4random_uniform(2)) return;
     [self checkDaypartGreeting];
-    CGRect host = self.superview.bounds;
-    CGFloat w = self.frame.size.width, hgt = self.frame.size.height;
-    CGFloat dx = (60 + arc4random_uniform(81)) * (arc4random_uniform(2) ? 1 : -1);
-    CGFloat dy = (int)arc4random_uniform(81) - 40;
-    CGPoint target = CGPointMake(
-        MAX(w/2 + 4, MIN(self.center.x + dx, host.size.width - w/2 - 4)),
-        MAX(hgt/2 + 4, MIN(self.center.y + dy, host.size.height - hgt/2 - 4)));
-    if (hypot(target.x - self.center.x, target.y - self.center.y) < 30) return;
-    BOOL left = target.x < self.center.x;
-    if (![self.petView playWalkFacingLeft:left]) return;
     _walking = YES;
-    double dur = hypot(target.x - self.center.x, target.y - self.center.y) / 45.0;
+    NSUInteger gen = ++_iconGen;
+    __block NSInteger c, r; [self nearestSlotCol:&c row:&r];
     __weak LCPetOverlayView *weakSelf = self;
-    [UIView animateWithDuration:dur delay:0
-        options:UIViewAnimationOptionCurveLinear |
-                UIViewAnimationOptionAllowUserInteraction
-        animations:^{ weakSelf.center = target; }
-        completion:^(BOOL done) {
-            LCPetOverlayView *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf->_walking) return;
-            strongSelf->_walking = NO;
-            [strongSelf.petView endWalkAndSit]; // 走到停下坐好
+    uint32_t roll = arc4random_uniform(100);
+    if (roll < 50) { // 连跳1-3个相邻图标
+        __block NSInteger hops = 1 + arc4random_uniform(3);
+        __block void (^step)(void) = nil;
+        step = ^{
+            LCPetOverlayView *st = weakSelf;
+            if (!st || st->_iconGen != gen) return;
+            if (hops-- <= 0 || ![st iconPlayGuardOK]) { [st finishIconPlay:gen]; return; }
+            NSInteger nc = c, nr = r;
+            switch (arc4random_uniform(4)) {
+                case 0: nc = MIN(3, c + 1); break;
+                case 1: nc = MAX(0, c - 1); break;
+                case 2: nr = MIN(5, r + 1); break;
+                default: nr = MAX(0, r - 1); break;
+            }
+            if (nc == c && nr == r) nc = (c + 1) % 4;
+            c = nc; r = nr;
+            [st hopToPoint:[st overlayCenterStandingOnSlotCol:c row:r] gen:gen
+                      done:^{ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                          (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), step); }];
+        };
+        step();
+    } else if (roll < 70) { // 图标上趴睡一会儿，醒来跳下
+        NSInteger sc2 = arc4random_uniform(4), sr2 = arc4random_uniform(6);
+        [self hopToPoint:[self overlayCenterStandingOnSlotCol:sc2 row:sr2] gen:gen done:^{
+            LCPetOverlayView *st = weakSelf;
+            if (!st || st->_iconGen != gen) return;
+            if (![st.petView playIconSleep]) { [st finishIconPlay:gen]; return; }
+            [st spawnSymbols:@"Z" color:[UIColor systemIndigoColor] count:3];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)((15 + arc4random_uniform(16)) * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCPetOverlayView *st2 = weakSelf;
+                if (!st2 || st2->_iconGen != gen || ![st2 iconPlayGuardOK]) return;
+                CGPoint down = st2.center; down.y += 70; // 跳下图标
+                CGRect host = st2.superview.bounds;
+                down.y = MIN(down.y, host.size.height - 160); // 避开 Dock
+                [st2 hopToPoint:down gen:gen done:^{ [st2 finishIconPlay:gen]; }];
+            });
         }];
+    } else if (roll < 85) { // 钻进“文件夹”被挤扁，挣扎几秒挤出来
+        CGPoint slot = [self iconSlotCenterCol:c row:r];
+        [self hopToPoint:slot gen:gen done:^{
+            LCPetOverlayView *st = weakSelf;
+            if (!st || st->_iconGen != gen) return;
+            [UIView animateWithDuration:0.35 animations:^{
+                st.petView.transform = CGAffineTransformMakeScale(0.55, 0.38);
+            }];
+            CAKeyframeAnimation *wig = [CAKeyframeAnimation
+                animationWithKeyPath:@"transform.rotation.z"];
+            wig.values = @[@0, @0.18, @-0.18, @0.14, @-0.14, @0.1, @-0.1, @0];
+            wig.duration = 2.4;
+            [st.petView.layer addAnimation:wig forKey:@"squeezeWiggle"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCPetOverlayView *st2 = weakSelf;
+                if (!st2 || st2->_iconGen != gen) return;
+                [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.35
+                    initialSpringVelocity:8 options:0 animations:^{
+                        st2.petView.transform = CGAffineTransformIdentity;
+                    } completion:nil];
+                CGPoint out = [st2 overlayCenterStandingOnSlotCol:c row:r];
+                [st2 hopToPoint:out gen:gen done:^{ [st2 finishIconPlay:gen]; }];
+            });
+        }];
+    } else { // 躲图标后探头：下半身渐隐，只露上半身上下探
+        [self hopToPoint:[self overlayCenterStandingOnSlotCol:c row:r] gen:gen done:^{
+            LCPetOverlayView *st = weakSelf;
+            if (!st || st->_iconGen != gen) return;
+            CAGradientLayer *mask = [CAGradientLayer layer];
+            mask.frame = st.petView.bounds;
+            mask.colors = @[(id)UIColor.blackColor.CGColor,
+                            (id)UIColor.blackColor.CGColor,
+                            (id)UIColor.clearColor.CGColor];
+            mask.locations = @[@0, @0.45, @0.62];
+            st.petView.layer.mask = mask;
+            CAKeyframeAnimation *peek = [CAKeyframeAnimation
+                animationWithKeyPath:@"transform.translation.y"];
+            CGFloat ph = st.petView.bounds.size.height;
+            peek.values = @[@0, @(ph * 0.32), @(ph * 0.32), @0, @(ph * 0.32), @0];
+            peek.keyTimes = @[@0, @0.25, @0.45, @0.65, @0.85, @1];
+            peek.duration = 3.2;
+            [st.petView.layer addAnimation:peek forKey:@"iconPeek"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                LCPetOverlayView *st2 = weakSelf;
+                if (!st2 || st2->_iconGen != gen) return;
+                st2.petView.layer.mask = nil;
+                [st2 finishIconPlay:gen];
+            });
+        }];
+    }
 }
-- (void)stopWalk { // 用户触摸立即停，停在当前位置坐好
+- (void)stopWalk { // 用户触摸立即停（含图标互动），停在当前位置坐好
     if (!_walking) return;
     _walking = NO;
+    _iconGen++; // 作废图标互动后续序列
     CALayer *pres = self.layer.presentationLayer;
     if (pres) self.center = pres.position;
     [self.layer removeAllAnimations];
+    [self.petView.layer removeAnimationForKey:@"squeezeWiggle"];
+    [self.petView.layer removeAnimationForKey:@"iconPeek"];
+    self.petView.layer.mask = nil;
+    self.petView.transform = CGAffineTransformIdentity;
     [self.petView endWalkAndSit];
 }
 - (void)blink {
