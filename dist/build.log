@@ -16,23 +16,23 @@ LCPet.m:687:51: warning: capturing 'loop' strongly in this block is likely to le
 LCPet.m:680:5: note: block will be retained by the captured object
   680 |     loop = ^{
       |     ^~~~
-LCPet.m:1601:87: warning: capturing 'step' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 1601 |                           (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), step); }];
+LCPet.m:1631:87: warning: capturing 'step' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 1631 |                           (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), step); }];
       |                                                                                       ^~~~
-LCPet.m:1586:9: note: block will be retained by the captured object
- 1586 |         step = ^{
+LCPet.m:1616:9: note: block will be retained by the captured object
+ 1616 |         step = ^{
       |         ^~~~
-LCPet.m:2591:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2591 |                        dispatch_get_main_queue(), claimLoop);
+LCPet.m:2621:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2621 |                        dispatch_get_main_queue(), claimLoop);
       |                                                   ^~~~~~~~~
-LCPet.m:2588:5: note: block will be retained by the captured object
- 2588 |     claimLoop = ^{
+LCPet.m:2618:5: note: block will be retained by the captured object
+ 2618 |     claimLoop = ^{
       |     ^~~~~~~~~
-LCPet.m:2600:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 2600 |                        dispatch_get_main_queue(), tickLoop);
+LCPet.m:2630:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 2630 |                        dispatch_get_main_queue(), tickLoop);
       |                                                   ^~~~~~~~
-LCPet.m:2597:5: note: block will be retained by the captured object
- 2597 |     tickLoop = ^{
+LCPet.m:2627:5: note: block will be retained by the captured object
+ 2627 |     tickLoop = ^{
       |     ^~~~~~~~
 6 warnings generated.
 LCPet.dylib: Mach-O 64-bit dynamically linked shared library arm64
