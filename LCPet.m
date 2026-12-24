@@ -515,6 +515,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)finishRestore; // 首次读档恢复状态：直接进尾段 loop，不播 intro
 - (BOOL)playWalkFacingLeft:(BOOL)left; // 漫步：anim_walk 循环，缺失 stand+位移兜底
 - (void)endWalkAndSit; // 漫步结束/被打断：恢复朝向，回 idle 坐好
+- (void)resetFlipAndFade; // 朝向翻转/交叉淡化层强制复位（cleanup 统一调用）
 - (BOOL)playIconSleep; // 图标上趴睡：sleep 尾段呼吸 loop
 @property (nonatomic, readonly) BOOL isIdleState;
 - (NSString *)iconPlayBlockReason; // nil=可演图标互动；否则返回阻塞原因（diag 用）
@@ -643,8 +644,12 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         _fadeView.frame = _poseView.frame;
         _fadeView.alpha = 1; _fadeView.hidden = NO;
         [self bringSubviewToFront:_fadeView];
+        NSUInteger fadeGen = gen;
         [UIView animateWithDuration:0.15 animations:^{ _fadeView.alpha = 0; }
-            completion:^(BOOL done) { _fadeView.hidden = YES; }];
+            completion:^(BOOL done) {
+                // 旧淡化完成回调不得藏掉新动画刚启用的淡化层
+                if (fadeGen == _animGen) { _fadeView.hidden = YES; _fadeView.alpha = 0; }
+            }];
     }
     (void)gen;
     _currentAnim = [name copy];
@@ -723,12 +728,25 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _poseUntil = NSDate.date.timeIntervalSince1970 + 120;
     return [self playAnim:@"sleep" from:0.82 to:1 fps:4 loop:YES pingPong:YES then:nil];
 }
-- (void)endWalkAndSit {
+- (void)resetFlipAndFade {
     _poseView.transform = CGAffineTransformIdentity;
     _fadeView.transform = CGAffineTransformIdentity;
+    _fadeView.alpha = 0; _fadeView.hidden = YES;
+}
+- (void)endWalkAndSit {
+    [self resetFlipAndFade];
     _poseUntil = 0;
+    NSString *desired = [self desiredStateKey];
+    BOOL sleepOrSick = [desired isEqualToString:@"sleep"] ||
+                       [desired isEqualToString:@"sick"];
+    if (sleepOrSick && [desired isEqualToString:_stateKey]) {
+        // 已在睡觉/生病尾段 loop：触摸/打断只复位朝向，绝不重播 intro
+        [self resumeAnimIfNeeded];
+        return;
+    }
+    if (sleepOrSick) _skipNextIntro = YES; // 从跑动切回睡/病：直接尾段
     _stateKey = nil;
-    [self updateShibaLayers]; // 回 idle 坐好
+    [self updateShibaLayers]; // 回 idle 坐好（或睡/病尾段）
 }
 - (void)pauseAnim { [_link invalidate]; _link = nil; }
 - (void)stopAnim {
@@ -1499,11 +1517,33 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 
 #pragma mark - 悬浮宠物（拖拽/靠边/摸摸动画/气泡/粒子）
 
+// 本地 stub 未声明的 UIKit 既有 API（真机 SDK 本就有，分类重声明无副作用）
+@class NSSet, UITouch;
+@interface UIGestureRecognizer (LCPetCompat)
+@property (nonatomic, assign) id delegate;
+@property (nonatomic) BOOL enabled, cancelsTouchesInView;
+@property (nonatomic) BOOL delaysTouchesBegan, delaysTouchesEnded;
+- (void)requireGestureRecognizerToFail:(UIGestureRecognizer *)other;
+@end
+@interface UILongPressGestureRecognizer (LCPetCompat)
+@property (nonatomic) CGFloat allowableMovement;
+@end
+@interface UIView (LCPetCompat)
+- (void)removeGestureRecognizer:(UIGestureRecognizer *)g;
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event;
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event;
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event;
+@end
+@interface CALayer (LCPetCompat)
+@property (nonatomic, readonly) NSArray *animationKeys;
+@end
+
 @interface LCPetOverlayView : UIView
 @property (nonatomic, strong) LCPetView *petView;
 @property (nonatomic, strong) UILabel *bubble;
 @property (nonatomic) BOOL docked;
 @property (nonatomic, readonly) BOOL walking; // 跑动中：位置/alpha 单一来源，ensure 不抢写
+@property (nonatomic, readonly) BOOL dragging;
 @property (nonatomic) BOOL dockedLeft;
 @property (nonatomic) double scale;
 - (void)showBubble:(NSString *)text seconds:(NSTimeInterval)seconds;
@@ -1522,6 +1562,24 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)startSceneWatch; // 面板关闭/回桌面恢复（幂等）
 - (void)stopSceneWatch;  // 面板打开立刻停轮询，绝不与面板抢主线程
 - (void)scheduleWalk;    // 幂等：ensure 自检兜底重启漫步调度
+- (void)stopWalk;        // 统一打断：冻结位置+清 mask/alpha/transform+回状态动画
+- (void)reconcileVisualState; // ensure 安全网：非动作期强制清残留（mask 永不合法）
+@end
+
+@interface LCPetOverlayView (LCPetPrivate)
+- (void)cleanupVisualState;
+- (void)finishCurrentAction;
+- (NSUInteger)beginIconAction;
+- (void)interruptCurrentActionPreservingSurface:(BOOL)preserve;
+- (void)finishIconPlay:(NSUInteger)gen;
+- (void)finishIconPlay:(NSUInteger)gen keepDockGuard:(BOOL)keepDock
+             keepMulti:(BOOL)keepMulti keepFolder:(BOOL)keepFolder;
+- (CGPoint)standingCenterCol:(NSInteger)c row:(NSInteger)r;
+- (CGPoint)dockStandingCenterCol:(NSInteger)c;
+- (CGPoint)pillStandingCenter;
+- (CGPoint)nearestStandingCenterToPoint:(CGPoint)pt;
+- (BOOL)iconPlayGuardOK;
+- (BOOL)feetOnSurface;
 @end
 
 @implementation LCPetOverlayView {
@@ -1539,8 +1597,13 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     UIWindow *_multiWin; BOOL _onMultiWin;
     BOOL _dockGuard; BOOL _pillSleep; NSTimeInterval _lastWelcomeAt;
     BOOL _hostInteracting; __weak UIWindow *_monitoredWin;
+    UIGestureRecognizer *_tapGR, *_dblGR, *_longPressGR, *_panGR, *_hostLPGR;
+    BOOL _longPressActive; NSTimeInterval _lastLongPressAt;
+    CGFloat _panMoved; BOOL _hostDodged;
+    void (^_runStep)(void); // 长跑步进块强引用，finish/interrupt 时释放
 }
 - (BOOL)walking { return _walking; }
+- (BOOL)dragging { return _dragging; }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = UIColor.clearColor;
@@ -1557,20 +1620,34 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         _petView.backgroundColor = UIColor.clearColor;
         [self addSubview:_petView];
 
+        // 手势分工（单一判定）：触摸落下先冻结跑动（touchesBegan）；
+        // 静止按住 0.42s=长按菜单（容忍 24pt 漂移）；0.42s 内移动>=20pt=拖动；
+        // 点按/双击等长按判定失败才触发，长按成功后 pan 被禁用防误拖。
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
             initWithTarget:self action:@selector(onTap:)];
-        [self addGestureRecognizer:tap]; // 不等双击判定，点按立即摸摸
+        tap.delegate = (id)self; tap.cancelsTouchesInView = NO;
+        tap.delaysTouchesBegan = NO; tap.delaysTouchesEnded = NO;
+        [self addGestureRecognizer:tap]; _tapGR = tap; // 不等双击，点按立即摸摸
         UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc]
             initWithTarget:self action:@selector(onDoubleTap:)];
         dbl.numberOfTapsRequired = 2;
-        [self addGestureRecognizer:dbl];
+        dbl.delegate = (id)self; dbl.cancelsTouchesInView = NO;
+        dbl.delaysTouchesBegan = NO; dbl.delaysTouchesEnded = NO;
+        [self addGestureRecognizer:dbl]; _dblGR = dbl;
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
             initWithTarget:self action:@selector(onLongPress:)];
-        lp.minimumPressDuration = 0.45;
-        [self addGestureRecognizer:lp];
+        lp.minimumPressDuration = 0.42;
+        lp.allowableMovement = 24; // 手指轻微漂移/宠物刚冻结不误判失败
+        lp.delegate = (id)self; lp.cancelsTouchesInView = NO;
+        lp.delaysTouchesBegan = NO; lp.delaysTouchesEnded = NO;
+        [self addGestureRecognizer:lp]; _longPressGR = lp;
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
             initWithTarget:self action:@selector(onPan:)];
-        [self addGestureRecognizer:pan];
+        pan.delegate = (id)self; pan.cancelsTouchesInView = NO;
+        pan.delaysTouchesBegan = NO; pan.delaysTouchesEnded = NO;
+        [self addGestureRecognizer:pan]; _panGR = pan;
+        [tap requireGestureRecognizerToFail:lp];
+        [dbl requireGestureRecognizerToFail:lp];
     }
     return self;
 }
@@ -1583,6 +1660,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 }
 - (void)applyScale:(double)scale {
     scale = MAX(0.6, MIN(1.8, scale));
+    BOOL wasOnSurface = self.superview && !self.docked && !_dragging &&
+                        [self feetOnSurface];
     self.scale = scale;
     CGPoint c = self.center;
     self.frame = CGRectMake(0, 0, 160 * scale, 150 * scale);
@@ -1592,12 +1671,18 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     self.bubble.layer.cornerRadius = 14 * scale;
     CGFloat pet = 84 * scale;
     self.petView.frame = CGRectMake((160 * scale - pet) / 2, 56 * scale, pet, pet);
+    // 尺寸变了旧 mask/transform 一律作废（mask frame 按旧 bounds 会切掉下半身）
+    if (!_dragging) [self cleanupVisualState];
+    else self.petView.layer.mask = nil;
+    if (wasOnSurface) // 缩放后脚底偏移变了，重新贴回最近图标顶不进图标
+        self.center = [self nearestStandingCenterToPoint:self.center];
     [self.petView setNeedsDisplay];
 }
 - (void)startIdle {
     if (LCPetManager.shared.desktopOnlyHidesPet) return;
     if (_idleStarted) return; // 重复调用不重启呼吸/定时器（每次进App不从头演）
     _idleStarted = YES;
+    if (!_walking && !_dragging) [self cleanupVisualState];
     // 不叠加呼吸缩放：帧动画本身有呼吸，再缩放=上下抖
     [self.petView.layer removeAnimationForKey:@"breathe"];
     [_blinkTimer invalidate];
@@ -1662,7 +1747,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
                 else if (now - strongSelf->_walkWatchSince > 35) {
                     LCPetLog(@"iconplay-watchdog-force-finish");
                     strongSelf->_walkWatchSince = 0;
-                    [strongSelf finishIconPlay:strongSelf->_iconGen];
+                    [strongSelf stopWalk]; // 冻结当前位置全清，不跳动画终点
                 }
             } else strongSelf->_walkWatchSince = 0;
             [strongSelf checkDaypartGreeting];
@@ -1711,27 +1796,138 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     return CGPointMake(l.sideInset + l.iconSize / 2 + colPitch * c,
                        l.firstRowTop + l.iconSize / 2 + l.rowPitch * r);
 }
-- (CGPoint)overlayCenterStandingOnSlotCol:(NSInteger)c row:(NSInteger)r {
-    CGPoint slot = [self iconSlotCenterCol:c row:r];
+// 宠物脚底/头顶相对 overlay 中心的偏移（由 petView 实际 frame 算，单一来源）
+- (CGFloat)petBottomOffset {
+    return self.petView.frame.origin.y + self.petView.frame.size.height -
+           self.bounds.size.height / 2;
+}
+- (CGFloat)petTopOffset {
+    return self.petView.frame.origin.y - self.bounds.size.height / 2;
+}
+// 站图标顶：脚底=图标顶+6。行钳 1..5（首行顶太靠状态栏/灵动岛，不站首行，
+// 旧版 MAX(120) 钳位把宠物压进首行图标内部）；绝不返回图标中心类落点。
+- (CGPoint)standingCenterCol:(NSInteger)c row:(NSInteger)r {
+    c = MAX(0, MIN(3, c)); r = MAX(1, MIN(5, r));
     LCPetIconLayout l = [self iconLayout];
-    CGFloat sc = MAX(0.6, self.scale);
-    // petView 底边在 overlay 中心下方约65*scale，站图标顶轻压6pt
-    // 首行站立 center≈21 头顶出屏被状态栏切（视频bug）：钳到>=120，首行改站图标下沿
-    return CGPointMake(slot.x, MAX(120, slot.y - l.iconSize / 2 - 65 * sc + 6));
+    CGPoint out;
+    do { // 大尺寸站首行头顶出屏时自动降一行，脚仍在图标顶
+        CGPoint slot = [self iconSlotCenterCol:c row:r];
+        out = CGPointMake(slot.x, slot.y - l.iconSize / 2 - [self petBottomOffset] + 6);
+    } while (out.y + [self petTopOffset] < 2 && r++ < 5);
+    return out;
+}
+- (CGPoint)overlayCenterStandingOnSlotCol:(NSInteger)c row:(NSInteger)r {
+    return [self standingCenterCol:c row:r];
+}
+// Dock 顶站立：脚底=Dock 顶（底边上 95pt，与 entry 旧落点一致）+6
+- (CGPoint)dockStandingCenterCol:(NSInteger)c {
+    c = MAX(0, MIN(3, c));
+    CGRect host = self.superview.bounds;
+    CGPoint slot = [self iconSlotCenterCol:c row:5];
+    return CGPointMake(slot.x, host.size.height - 95 - [self petBottomOffset] + 6);
+}
+// 搜索胶囊顶站立：脚底=胶囊顶（底边上 150pt，沿用旧估算）
+- (CGPoint)pillStandingCenter {
+    CGRect host = self.superview.bounds;
+    return CGPointMake(host.size.width / 2,
+                       host.size.height - 150 - [self petBottomOffset] + 6);
 }
 - (void)nearestSlotCol:(NSInteger *)oc row:(NSInteger *)orr {
-    CGFloat best = 1e9; *oc = 0; *orr = 0;
-    for (NSInteger r = 0; r < 6; r++) for (NSInteger c = 0; c < 4; c++) {
-        CGPoint t = [self overlayCenterStandingOnSlotCol:c row:r];
+    CGFloat best = 1e9; *oc = 0; *orr = 1;
+    for (NSInteger r = 1; r < 6; r++) for (NSInteger c = 0; c < 4; c++) {
+        CGPoint t = [self standingCenterCol:c row:r];
         CGFloat d = hypot(t.x - self.center.x, t.y - self.center.y);
         if (d < best) { best = d; *oc = c; *orr = r; }
     }
 }
+- (CGPoint)nearestStandingCenterToPoint:(CGPoint)pt {
+    CGFloat best = 1e9; CGPoint out = [self standingCenterCol:0 row:1];
+    for (NSInteger r = 1; r < 6; r++) for (NSInteger c = 0; c < 4; c++) {
+        CGPoint t = [self standingCenterCol:c row:r];
+        CGFloat d = hypot(t.x - pt.x, t.y - pt.y);
+        if (d < best) { best = d; out = t; }
+    }
+    return out;
+}
+// 脚底是否落在某条可站表面线（图标行顶/Dock 顶/胶囊顶）上：冲浪/长跑起步判定
+- (BOOL)feetOnSurface {
+    if (!self.superview) return NO;
+    CGFloat feet = self.center.y + [self petBottomOffset];
+    for (NSInteger r = 1; r < 6; r++) {
+        CGPoint t = [self standingCenterCol:0 row:r];
+        if (fabs(feet - (t.y + [self petBottomOffset])) < 10) return YES;
+    }
+    if (fabs(feet - ([self dockStandingCenterCol:0].y + [self petBottomOffset])) < 10)
+        return YES;
+    if (fabs(feet - ([self pillStandingCenter].y + [self petBottomOffset])) < 10)
+        return YES;
+    return NO;
+}
 - (BOOL)iconPlayGuardOK {
     return !self.hidden && self.superview && !self.docked && !_dragging &&
+        !_hostInteracting && !_longPressActive &&
+        !(self.radialView && !self.radialView.hidden) &&
         !LCPetManager.shared.panelOpen && !LCPetManager.shared.desktopOnlyHidesPet &&
         UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
 }
+
+#pragma mark 统一状态机（位置/alpha/mask/transform 单一来源）
+// 所有动作结束/打断/触摸都走 cleanup/finish/interrupt，禁止各分支私自收尾。
+// mask 永不合法（探头渐隐已取消：无法识别大文件夹槽位，宁可不做），见必清。
+- (void)cleanupVisualState {
+    self.petView.layer.mask = nil;
+    self.alpha = self.docked ? 0.6 : 1; // 贴边半透明只由 docked 决定
+    self.petView.transform = CGAffineTransformIdentity;
+    for (NSString *k in @[@"squeezeWiggle", @"iconPeek", @"folderSqueeze",
+                          @"hop", @"shake", @"breathe"])
+        [self.petView.layer removeAnimationForKey:k];
+    if (!_editMode) [self.petView.layer removeAnimationForKey:@"editJiggle"];
+}
+// ensure 安全网：动作期只修 mask/alpha（不抢 transform/动画）；
+// 非动作期全清。残留最迟下一次 ensure（<=1s）自愈。
+- (void)reconcileVisualState {
+    self.petView.layer.mask = nil;
+    if (!_dragging) self.alpha = self.docked ? 0.6 : 1;
+    if (_walking || _dragging || _surfing || _longPressActive) return;
+    if (self.radialView && !self.radialView.hidden) return;
+    CGAffineTransform t = self.petView.transform;
+    BOOL identity = fabs(t.a - 1) < 0.001 && fabs(t.b) < 0.001 &&
+                    fabs(t.c) < 0.001 && fabs(t.d - 1) < 0.001 &&
+                    fabs(t.tx) < 0.001 && fabs(t.ty) < 0.001;
+    if (!identity && self.petView.layer.animationKeys.count == 0)
+        [self cleanupVisualState];
+    else if (identity && !_editMode &&
+             [self.petView.layer.animationKeys containsObject:@"editJiggle"])
+        [self.petView.layer removeAnimationForKey:@"editJiggle"];
+    [self.petView resetFlipAndFade]; // 非跑动期朝向翻转/淡化层不许残留
+}
+- (void)finishCurrentAction {
+    _runStep = nil;
+    _walking = NO; _dockGuard = NO; _pillSleep = NO;
+    _onMultiWin = NO; _folderOpen = NO; _surfing = NO;
+    [self.layer removeAllAnimations];
+    [self cleanupVisualState];
+    [self.petView endWalkAndSit];
+}
+- (NSUInteger)beginIconAction {
+    [self cleanupVisualState]; // 新动作不继承上一动作的任何视觉残留
+    _dockGuard = NO; _pillSleep = NO; _onMultiWin = NO; _folderOpen = NO;
+    _walking = YES;
+    return ++_iconGen;
+}
+// 打断：冻结在当前呈现位置（不跳到动画终点），作废后续序列，强制全清。
+// preserve=YES 仅供 touchesBegan 冻结（保留 Dock守卫/胶囊/小窗标记等点按判定）。
+- (void)interruptCurrentActionPreservingSurface:(BOOL)preserve {
+    _iconGen++; // 作废图标互动后续序列（旧 dispatch_after 靠 gen 自行失效）
+    CALayer *pres = self.layer.presentationLayer;
+    CGPoint frozen = pres ? pres.position : self.center;
+    [self.layer removeAllAnimations];
+    self.center = frozen;
+    BOOL dock = _dockGuard, pill = _pillSleep, multi = _onMultiWin;
+    [self finishCurrentAction];
+    if (preserve) { _dockGuard = dock; _pillSleep = pill; _onMultiWin = multi; }
+}
+- (void)stopWalk { [self interruptCurrentActionPreservingSurface:NO]; }
 // 抛物线跳到目标点，落点 squash；gen 作废被触摸打断的序列
 - (void)hopToPoint:(CGPoint)target gen:(NSUInteger)gen done:(void (^)(void))done {
     CGPoint from = self.center;
@@ -1752,24 +1948,30 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.56 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         LCPetOverlayView *st = weakSelf;
-        if (!st || st->_iconGen != gen || !st->_walking) return;
-        [st squash:1.14 scaleY:0.84 rotation:0]; // 落点压一下
-        if (done) done();
+        if (!st || st->_iconGen != gen || !st->_walking) return; // 打断方已全清
+        if (done) done(); // 先收尾/续跑，再落点 squash（旧版 squash 被 finish 清掉）
+        if (st->_iconGen == gen && !st->_dragging)
+            [st squash:1.14 scaleY:0.84 rotation:0];
     });
 }
 - (void)finishIconPlay:(NSUInteger)gen {
+    [self finishIconPlay:gen keepDockGuard:NO keepMulti:NO keepFolder:NO];
+}
+// gen 不匹配=已被 interrupt 全清或新动作接管，不抢清新动作状态。
+// keep* 标记在全清之后恢复（Dock守卫/坐小窗/文件夹打开的驻留状态）。
+- (void)finishIconPlay:(NSUInteger)gen keepDockGuard:(BOOL)keepDock
+             keepMulti:(BOOL)keepMulti keepFolder:(BOOL)keepFolder {
     if (_iconGen != gen) return;
-    _walking = NO; _dockGuard = NO; _pillSleep = NO;
-    if (!self.docked) self.alpha = 1;
-    self.petView.layer.mask = nil;
-    self.petView.transform = CGAffineTransformIdentity;
-    [self.petView endWalkAndSit];
+    [self finishCurrentAction];
+    _dockGuard = keepDock; _onMultiWin = keepMulti; _folderOpen = keepFolder;
 }
 - (BOOL)maybeWalk {
     NSString *why = nil;
     if (_walking) why = @"walking";
     else if (_dragging) why = @"dragging";
     else if (self.docked) why = @"docked";
+    else if (_hostInteracting) why = @"host-interacting";
+    else if (_longPressActive) why = @"long-press";
     else if (self.hidden || !self.superview) why = @"hidden-or-no-superview";
     else if (LCPetManager.shared.panelOpen) why = @"panel-open";
     else if (LCPetManager.shared.desktopOnlyHidesPet) why = @"desktopOnly-hides";
@@ -1785,85 +1987,84 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         return NO;
     }
     [self checkDaypartGreeting];
-    _walking = YES;
-    NSUInteger gen = ++_iconGen;
+    NSUInteger gen = [self beginIconAction]; // 起步先全清，不继承残留
     __block NSInteger c, r; [self nearestSlotCol:&c row:&r];
     __weak LCPetOverlayView *weakSelf = self;
     uint32_t roll = arc4random_uniform(100);
     LCPetLog([NSString stringWithFormat:@"iconplay-decision play roll=%u expr=%ld stateKey=%@",
               roll, (long)self.petView.expression, self.petView.debugStateKey]);
-    if (roll < 45) { // 长跑：只沿水平方向用腿跑（参考 shimeji/webmeji：walk 只做水平位移+朝向翻转，换行用跳跃，绝不竖直滑行）
-        self.alpha = 1; // 跑动中不许半透明（贴边 alpha 残留）
-        CGRect host = self.superview.bounds;
-        CGFloat leftX = 60, rightX = host.size.width - 60;
-        // 路线=一串水平段 (y, x终点)；段间 y 不同则先跳过去再跑
+    if (roll < 45) { // 长跑：只沿图标行顶/Dock 顶水平跑，换行抛物线跳，脚不进图标内部
+        // 路线=一串水平段终点（行顶线两端列中心）；段间 y 不同先跳再跑
         NSMutableArray *segs = [NSMutableArray array];
         uint32_t route = arc4random_uniform(3);
-        if (route == 0) { // 沿图标行来回跑 3-4 行（避开首行：站首行头顶出屏）
-            NSInteger r0 = 1 + arc4random_uniform(3);
-            NSInteger rows = 3 + arc4random_uniform(2);
+        if (route == 0) { // 沿 2-3 行图标顶来回跑
+            NSInteger r0 = 1 + arc4random_uniform(3); // 1..3
+            NSInteger rows = 2 + arc4random_uniform(2);
             for (NSInteger i = 0; i < rows; i++) {
                 NSInteger rr = MIN(5, r0 + i);
-                CGFloat y = [self overlayCenterStandingOnSlotCol:0 row:rr].y;
-                [segs addObject:[NSValue valueWithCGPoint:CGPointMake(i % 2 ? leftX : rightX, y)]];
-                [segs addObject:[NSValue valueWithCGPoint:CGPointMake(i % 2 ? rightX : leftX, y)]];
+                [segs addObject:[NSValue valueWithCGPoint:
+                    [self standingCenterCol:(i % 2 ? 0 : 3) row:rr]]];
+                [segs addObject:[NSValue valueWithCGPoint:
+                    [self standingCenterCol:(i % 2 ? 3 : 0) row:rr]]];
             }
-        } else if (route == 1) { // 沿屏幕下沿（Dock 上方）来回跑 2-3 趟
-            CGFloat y = host.size.height - 215;
-            NSInteger trips = 2 + arc4random_uniform(2);
-            for (NSInteger i = 0; i < trips * 2; i++)
-                [segs addObject:[NSValue valueWithCGPoint:CGPointMake(i % 2 ? leftX : rightX, y)]];
-        } else { // 绕桌面跑：上沿(状态栏下安全区)->右列行->下沿->左列行，全水平段+跳换行
-            CGFloat topY = MAX(175, [self overlayCenterStandingOnSlotCol:0 row:1].y);
-            CGFloat botY = host.size.height - 215;
-            CGFloat midY = [self overlayCenterStandingOnSlotCol:0 row:3].y;
-            NSArray *pts = @[[NSValue valueWithCGPoint:CGPointMake(rightX, topY)],
-                             [NSValue valueWithCGPoint:CGPointMake(leftX, topY)],
-                             [NSValue valueWithCGPoint:CGPointMake(rightX, midY)],
-                             [NSValue valueWithCGPoint:CGPointMake(leftX, midY)],
-                             [NSValue valueWithCGPoint:CGPointMake(rightX, botY)],
-                             [NSValue valueWithCGPoint:CGPointMake(leftX, botY)]];
-            NSInteger start = arc4random_uniform(2);
-            for (NSInteger i = 0; i < 6; i++) [segs addObject:pts[(start + i) % 6]];
+        } else if (route == 1) { // 沿 Dock 顶来回跑 2 趟
+            for (NSInteger i = 0; i < 4; i++)
+                [segs addObject:[NSValue valueWithCGPoint:
+                    [self dockStandingCenterCol:(i % 2 ? 0 : 3)]]];
+        } else { // 行顶 -> 下一行顶 -> Dock 顶，全水平段+跳换行
+            NSArray *lanes = @[@1, @3];
+            for (NSNumber *rn in lanes) {
+                NSInteger rr = rn.integerValue;
+                [segs addObject:[NSValue valueWithCGPoint:
+                    [self standingCenterCol:3 row:rr]]];
+                [segs addObject:[NSValue valueWithCGPoint:
+                    [self standingCenterCol:0 row:rr]]];
+            }
+            [segs addObject:[NSValue valueWithCGPoint:[self dockStandingCenterCol:3]]];
+            [segs addObject:[NSValue valueWithCGPoint:[self dockStandingCenterCol:0]]];
         }
         LCPetLog([NSString stringWithFormat:@"iconplay-longrun route=%u segs=%lu",
                   route, (unsigned long)segs.count]);
         __block NSUInteger idx = 0;
-        __block void (^runStep)(void) = nil;
-        runStep = ^{
+        __block __weak void (^weakRunStep)(void) = nil; // 按引用捕获后赋值
+        void (^runStep)(void) = ^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
-            if (idx >= segs.count || ![st iconPlayGuardOK] || st->_hostInteracting) {
+            if (idx >= segs.count || ![st iconPlayGuardOK]) {
                 [st finishIconPlay:gen]; return;
             }
             CGPoint target = [segs[idx++] CGPointValue];
-            target.x = MAX(50, MIN(target.x, host.size.width - 50));
-            target.y = MAX(120, MIN(target.y, host.size.height - 170)); // 头不许出屏/进状态栏
-            // 换行：先抛物线跳到新行同侧，再水平跑；不竖直滑
+            // 换行：先抛物线跳到新行顶同侧（落点脚在行顶线），再水平跑
             if (fabs(target.y - st.center.y) > 30) {
                 CGPoint jumpTo = CGPointMake(st.center.x, target.y);
                 idx--; // 跳完再跑这一段
-                [st hopToPoint:jumpTo gen:gen done:^{ runStep(); }];
+                [st hopToPoint:jumpTo gen:gen done:^{ if (weakRunStep) weakRunStep(); }];
                 return;
             }
             CGFloat dist = fabs(target.x - st.center.x);
-            if (dist < 30) { runStep(); return; }
+            if (dist < 30) { if (weakRunStep) weakRunStep(); return; }
             [st.petView playWalkFacingLeft:target.x < st.center.x];
-            // 步态同步：walk 帧步频约1.8步/s、步幅约36pt => 约65pt/s；旧105pt/s=滑行
+            // 步态同步：walk 帧步频约1.8步/s、步幅约36pt => 约65pt/s
             double dur = dist / 65.0;
             [UIView animateWithDuration:dur delay:0
                 options:UIViewAnimationOptionCurveLinear |
                         UIViewAnimationOptionBeginFromCurrentState
                 animations:^{ st.center = CGPointMake(target.x, st.center.y); }
                 completion:^(BOOL fin) {
-                    // 被打断(fin=NO)也要收尾/续跑，旧版只认 fin=YES 会卡死 _walking
-                    if (st->_iconGen == gen) runStep();
+                    // 被打断(fin=NO)也要收尾/续跑；gen 变化说明 interrupt 已全清
+                    if (st->_iconGen == gen && weakRunStep) weakRunStep();
                 }];
         };
-        runStep();
-    } else if (roll < 54) { // 图标上趴睡一会儿，醒来跳下
+        weakRunStep = runStep;
+        _runStep = runStep; // ivar 强持有，finish/interrupt 释放，无自引用环
+        if (![self feetOnSurface]) {
+            // 起点被用户拖放在图标内部等位置：先跳上最近图标顶再开跑
+            [self hopToPoint:[self nearestStandingCenterToPoint:self.center]
+                         gen:gen done:^{ if (weakRunStep) weakRunStep(); }];
+        } else runStep();
+    } else if (roll < 54) { // 图标顶趴睡一会儿，醒来跳到相邻图标顶
         NSInteger sc2 = arc4random_uniform(4), sr2 = 1 + arc4random_uniform(5);
-        [self hopToPoint:[self overlayCenterStandingOnSlotCol:sc2 row:sr2] gen:gen done:^{
+        [self hopToPoint:[self standingCenterCol:sc2 row:sr2] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
             if (![st.petView playIconSleep]) { [st finishIconPlay:gen]; return; }
@@ -1874,60 +2075,39 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 LCPetOverlayView *st2 = weakSelf;
                 if (!st2 || st2->_iconGen != gen) return;
                 if (![st2 iconPlayGuardOK]) { [st2 finishIconPlay:gen]; return; }
-                CGPoint down = st2.center; down.y += 70; // 跳下图标
-                CGRect host = st2.superview.bounds;
-                down.y = MIN(down.y, host.size.height - 160); // 避开 Dock
-                [st2 hopToPoint:down gen:gen done:^{ [st2 finishIconPlay:gen]; }];
+                NSInteger nc = sc2 < 3 ? sc2 + 1 : sc2 - 1; // 相邻图标顶，不跳进图标
+                [st2 hopToPoint:[st2 standingCenterCol:nc row:sr2] gen:gen
+                           done:^{ [st2 finishIconPlay:gen]; }];
             });
         }];
-    } else if (roll < 66) { // 钻进“文件夹”被挤扁，挣扎几秒挤出来
-        CGPoint slot = [self iconSlotCenterCol:c row:r];
-        [self hopToPoint:slot gen:gen done:^{
+    } else if (roll < 66) { // 站图标顶挥爪看风景
+        // 原“钻文件夹被挤”已取消：无法识别大文件夹槽位，钻任何槽位都像钻进
+        // 普通 app 图标；宁可不做，改为站图标顶动作（mask/挤压 transform 不再产生）。
+        [self hopToPoint:[self standingCenterCol:c row:r] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
-            [UIView animateWithDuration:0.35 animations:^{
-                st.petView.transform = CGAffineTransformMakeScale(0.55, 0.38);
-            }];
-            CAKeyframeAnimation *wig = [CAKeyframeAnimation
-                animationWithKeyPath:@"transform.rotation.z"];
-            wig.values = @[@0, @0.18, @-0.18, @0.14, @-0.14, @0.1, @-0.1, @0];
-            wig.duration = 2.4;
-            [st.petView.layer addAnimation:wig forKey:@"squeezeWiggle"];
+            [st.petView showPose:@"wave" seconds:1.6];
+            [st showBubble:@"站高高看风景~" seconds:1.8];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCPetOverlayView *st2 = weakSelf;
-                if (!st2 || st2->_iconGen != gen) return;
-                [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.35
-                    initialSpringVelocity:8 options:0 animations:^{
-                        st2.petView.transform = CGAffineTransformIdentity;
-                    } completion:nil];
-                CGPoint out = [st2 overlayCenterStandingOnSlotCol:c row:r];
-                [st2 hopToPoint:out gen:gen done:^{ [st2 finishIconPlay:gen]; }];
+                (int64_t)(1.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf finishIconPlay:gen];
             });
         }];
-    } else if (roll < 78) { // Dock守卫：坐进 Dock 像第五个图标，点它开面板
-        CGRect host = self.superview.bounds;
-        LCPetIconLayout l = [self iconLayout];
+    } else if (roll < 78) { // Dock守卫：站在 Dock 顶边，点它开面板
         NSInteger dc = arc4random_uniform(4);
-        CGPoint slot = [self iconSlotCenterCol:dc row:5];
-        // Dock 在屏幕底部：图标中心约底边上 52pt，宠物坐在 Dock 顶边
-        CGPoint target = CGPointMake(slot.x, host.size.height - 96 - 65 * MAX(0.6, self.scale) + l.iconSize / 2);
-        [self hopToPoint:target gen:gen done:^{
+        [self hopToPoint:[self dockStandingCenterCol:dc] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
-            st->_dockGuard = YES;
-            [st finishIconPlay:gen]; st->_dockGuard = YES; // finish 会清标记，恢复
+            [st finishIconPlay:gen keepDockGuard:YES keepMulti:NO keepFolder:NO];
             [st showBubble:@"我在这守着！" seconds:1.8];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCPetOverlayView *st3 = weakSelf; if (st3) st3->_dockGuard = NO;
+                LCPetOverlayView *st3 = weakSelf;
+                if (st3 && st3->_iconGen == gen) st3->_dockGuard = NO;
             });
         }];
-    } else if (roll < 89) { // 搜索胶囊：趴底部搜索条上睡觉，点它跳开
-        CGRect host = self.superview.bounds;
-        CGPoint target = CGPointMake(host.size.width / 2,
-            host.size.height - 150 - 65 * MAX(0.6, self.scale));
-        [self hopToPoint:target gen:gen done:^{
+    } else if (roll < 89) { // 搜索胶囊：趴胶囊顶睡觉，点它跳上图标顶
+        [self hopToPoint:[self pillStandingCenter] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
             if (![st.petView playIconSleep]) { [st finishIconPlay:gen]; return; }
@@ -1939,34 +2119,21 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 LCPetOverlayView *st2 = weakSelf;
                 if (!st2 || st2->_iconGen != gen || !st2->_pillSleep) return;
                 st2->_pillSleep = NO;
-                CGPoint up = st2.center; up.y -= 90;
-                [st2 hopToPoint:up gen:gen done:^{ [st2 finishIconPlay:gen]; }];
+                if (![st2 iconPlayGuardOK]) { [st2 finishIconPlay:gen]; return; }
+                NSInteger cc, rr; [st2 nearestSlotCol:&cc row:&rr];
+                [st2 hopToPoint:[st2 standingCenterCol:cc row:5] gen:gen
+                           done:^{ [st2 finishIconPlay:gen]; }];
             });
         }];
-    } else { // 躲图标后探头：下半身渐隐，只露上半身上下探
-        [self hopToPoint:[self overlayCenterStandingOnSlotCol:c row:r] gen:gen done:^{
+    } else { // 站图标顶探头张望（无 mask 渐隐：下半身永不透明化）
+        [self hopToPoint:[self standingCenterCol:c row:r] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
-            CAGradientLayer *mask = [CAGradientLayer layer];
-            mask.frame = st.petView.bounds;
-            mask.colors = @[(id)UIColor.blackColor.CGColor,
-                            (id)UIColor.blackColor.CGColor,
-                            (id)UIColor.clearColor.CGColor];
-            mask.locations = @[@0, @0.45, @0.62];
-            st.petView.layer.mask = mask;
-            CAKeyframeAnimation *peek = [CAKeyframeAnimation
-                animationWithKeyPath:@"transform.translation.y"];
-            CGFloat ph = st.petView.bounds.size.height;
-            peek.values = @[@0, @(ph * 0.32), @(ph * 0.32), @0, @(ph * 0.32), @0];
-            peek.keyTimes = @[@0, @0.25, @0.45, @0.65, @0.85, @1];
-            peek.duration = 3.2;
-            [st.petView.layer addAnimation:peek forKey:@"iconPeek"];
+            [st.petView showPose:@"wave" seconds:1.6];
+            [st showBubble:@"探头看看~" seconds:1.8];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(3.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LCPetOverlayView *st2 = weakSelf;
-                if (!st2 || st2->_iconGen != gen) return;
-                st2.petView.layer.mask = nil;
-                [st2 finishIconPlay:gen];
+                (int64_t)(1.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf finishIconPlay:gen];
             });
         }];
     }
@@ -1977,6 +2144,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (void)playFarewell {
     LCPetState fs = LCPetManager.shared.state;
     if (self.docked || _dragging || fs.sleeping || fs.sick || fs.stage == LCPetStageEgg) return;
+    [self stopWalk]; // 跑动中送行先冻结全清，再挥爪（不边跑边切姿势）
     [self.petView showPose:@"wave" seconds:1.2];
     self.bubble.text = @"去吧，我在这等你~"; // showBubble 有仅桌面守卫，送行时直设
     [UIView animateWithDuration:0.15 animations:^{ self.bubble.alpha = 1; }];
@@ -1986,12 +2154,12 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     LCPetState ws = LCPetManager.shared.state;
     if (now - _lastWelcomeAt < 20 || self.docked || _dragging || _walking ||
         ws.sleeping || ws.sick || ws.stage == LCPetStageEgg) return;
-    _lastWelcomeAt = now;
     if (![self iconPlayGuardOK]) return;
-    _walking = YES; NSUInteger gen = ++_iconGen;
+    _lastWelcomeAt = now;
+    NSUInteger gen = [self beginIconAction];
     NSInteger c, r; [self nearestSlotCol:&c row:&r];
     __weak LCPetOverlayView *weakSelf = self;
-    [self hopToPoint:[self overlayCenterStandingOnSlotCol:c row:r] gen:gen done:^{
+    [self hopToPoint:[self standingCenterCol:c row:r] gen:gen done:^{
         LCPetOverlayView *st = weakSelf;
         if (!st || st->_iconGen != gen) return;
         [st.petView showPose:@"wave" seconds:1.6];
@@ -2004,45 +2172,34 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     }];
 }
 - (BOOL)placeForEntry {
-    // 像它一直在桌面生活：进来时已在某处，不播移动过程。睡着=趴图标睡姿。
-    if (!self.superview || _dragging) {
+    // 像它一直在桌面生活：进来时已在某处，不播移动过程。睡着=趴睡尾段。
+    // 落点只许图标顶（行1..5）/Dock 顶/胶囊顶；原文件夹槽位中心+mask 探头
+    // 与任意空地随机已取消（无法识别大文件夹，落点必然进普通图标内部，
+    // 且 entry mask 无人清除=下半身永久透明）。
+    if (!self.superview || _dragging || _longPressActive ||
+        LCPetManager.shared.panelOpen) {
         LCPetLog([NSString stringWithFormat:@"entry-place skip superview=%d dragging=%d docked=%d",
                   self.superview != nil, _dragging, self.docked]);
         return NO;
     }
-    if (self.docked) { self.docked = NO; self.alpha = 1; } // 贴边也要换位，旧版直接 return=永远右边
-    _iconGen++; _walking = NO; _dockGuard = NO; _pillSleep = NO;
-    [self.layer removeAllAnimations];
-    self.petView.layer.mask = nil;
-    self.petView.transform = CGAffineTransformIdentity;
+    [self hideRadialMenu];
+    self.docked = NO; // 贴边也要换位；先解除再 interrupt，alpha 统一回 1
+    [self interruptCurrentActionPreservingSurface:NO]; // 全清 mask/alpha/transform
     LCPetState st = LCPetManager.shared.state;
     uint32_t roll = arc4random_uniform(100);
-    CGRect host = self.superview.bounds;
-    if (roll < 55) { // 随机图标槽位顶部（含首行）
-        NSInteger c = arc4random_uniform(4), r = arc4random_uniform(6);
-        self.center = [self overlayCenterStandingOnSlotCol:c row:r];
-    } else if (roll < 68) { // Dock 区坐着
-        CGFloat sc = MAX(0.6, self.scale);
-        self.center = CGPointMake(host.size.width * (0.2 + 0.15 * arc4random_uniform(5)),
-                                  host.size.height - 95 - 65 * sc + 6);
+    if (roll < 62) { // 随机图标顶
+        NSInteger c = arc4random_uniform(4), r = 1 + arc4random_uniform(5);
+        self.center = [self standingCenterCol:c row:r];
+    } else if (roll < 80) { // Dock 顶守卫
+        self.center = [self dockStandingCenterCol:arc4random_uniform(4)];
         _dockGuard = YES;
-    } else if (roll < 85) { // 文件夹位：槽位中心探头（下半渐隐）
-        NSInteger c = arc4random_uniform(4), r = arc4random_uniform(6);
-        CGPoint slot = [self iconSlotCenterCol:c row:r];
-        CGFloat sc = MAX(0.6, self.scale);
-        self.center = CGPointMake(slot.x, slot.y - 20 * sc);
-        CAGradientLayer *mask = [CAGradientLayer layer];
-        mask.frame = self.petView.bounds;
-        mask.colors = @[(id)UIColor.whiteColor.CGColor, (id)UIColor.whiteColor.CGColor,
-                        (id)UIColor.clearColor.CGColor];
-        mask.locations = @[@0.0, @0.55, @0.8];
-        self.petView.layer.mask = mask;
-    } else { // 屏幕各处空地坐着（左右中下随机）
-        CGFloat sc = MAX(0.6, self.scale);
-        self.center = CGPointMake(host.size.width * (0.15 + 0.07 * arc4random_uniform(11)),
-            host.size.height * (0.25 + 0.05 * arc4random_uniform(11)) - 40 * sc);
+    } else if (roll < 92) { // 搜索胶囊顶坐着
+        self.center = [self pillStandingCenter];
+    } else { // 底行图标顶（空地感最强的一行）
+        self.center = [self standingCenterCol:arc4random_uniform(4) row:5];
     }
-    if (st.sleeping || st.critical) [self.petView playIconSleep];
+    [self cleanupVisualState];
+    if (st.sleeping || st.critical) [self.petView playIconSleep]; // 睡姿尾段，不重播 intro
     else [self.petView endWalkAndSit];
     LCPetLog([NSString stringWithFormat:@"entry-place roll=%u center=%.0f,%.0f sleeping=%d",
               roll, self.center.x, self.center.y, st.sleeping]);
@@ -2057,7 +2214,9 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (void)stopSceneWatch {
     [_sceneTimer invalidate]; _sceneTimer = nil;
     _surfing = NO; _pageScroll = nil; _lastScrollSearch = 0; _lastOffsetX = 0;
-    if (!_walking) self.petView.transform = CGAffineTransformIdentity;
+    _hostInteracting = NO; _hostDodged = NO;
+    if (!_walking) [self cleanupVisualState]; // 冲浪倾斜等残留全清
+    else [self reconcileVisualState];
 }
 - (UIScrollView *)findPageScrollIn:(UIView *)v depth:(int)depth budget:(int *)budget {
     if (!v || depth > 6 || *budget <= 0) return nil;
@@ -2107,41 +2266,56 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (void)installHostTouchMonitor {
     UIWindow *home = LCPetHomeWindowCached();
     if (!home || home == _monitoredWin) return;
+    if (_monitoredWin && _hostLPGR)
+        [_monitoredWin removeGestureRecognizer:_hostLPGR]; // 旧窗口不留重复监听
     _monitoredWin = home;
     UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
         initWithTarget:self action:@selector(onHostLongPress:)];
     lp.minimumPressDuration = 0.35;
+    lp.allowableMovement = 30;
     lp.cancelsTouchesInView = NO;
     lp.delaysTouchesBegan = NO;
     lp.delaysTouchesEnded = NO;
     [home addGestureRecognizer:lp];
+    _hostLPGR = lp;
 }
 - (void)onHostLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan ||
         g.state == UIGestureRecognizerStateChanged) {
+        if (!self.superview || LCPetManager.shared.panelOpen) return;
+        CGPoint p = [g locationInView:self.superview];
+        // 触摸落在宠物/菜单上是宠物自己的长按，宿主监听绝不抢（旧版 0.35s
+        // 先于宠物 0.45s 长按触发 stopWalk+躲开=长按宠物它就跑、菜单不出）
+        CGRect petRect = CGRectMake(self.frame.origin.x + self.petView.frame.origin.x - 12,
+                                    self.frame.origin.y + self.petView.frame.origin.y - 12,
+                                    self.petView.frame.size.width + 24,
+                                    self.petView.frame.size.height + 24);
+        if (CGRectContainsPoint(petRect, p) || _longPressActive || _dragging ||
+            (self.radialView && !self.radialView.hidden)) return;
         if (!_hostInteracting) {
-            _hostInteracting = YES;
+            _hostInteracting = YES; _hostDodged = NO;
             [self stopWalk]; // 停跑动/互动，让出主线程与触摸
             LCPetLog(@"host-interact-begin pause-scans");
         }
-        // 触摸点靠近宠物就躲到对侧，不挡图标落点
-        CGPoint p = [g locationInView:self.superview];
-        if (hypot(p.x - self.center.x, p.y - self.center.y) < 150 && !self.docked) {
-            CGRect host = self.superview.bounds;
-            CGPoint away = CGPointMake(p.x < host.size.width / 2
-                ? host.size.width - 60 : 60, self.center.y);
+        // 触摸点靠近宠物就躲到对侧图标顶（只躲一次，不挡图标落点、不进图标）
+        if (!_hostDodged && !self.docked &&
+            hypot(p.x - self.center.x, p.y - self.center.y) < 150) {
+            _hostDodged = YES;
+            NSInteger c, r; [self nearestSlotCol:&c row:&r];
+            CGPoint away = [self standingCenterCol:(c < 2 ? 3 : 0) row:r];
             [UIView animateWithDuration:0.3 animations:^{ self.center = away; }];
         }
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled ||
                g.state == UIGestureRecognizerStateFailed) {
-        _hostInteracting = NO;
+        _hostInteracting = NO; _hostDodged = NO;
         LCPetLog(@"host-interact-end resume-scans");
     }
 }
 - (void)pollScene {
     [self installHostTouchMonitor];
     if (_hostInteracting) return; // 用户拖图标/编辑中：暂停一切扫描轮询，绝不抢主线程
+    if (_longPressActive || (self.radialView && !self.radialView.hidden)) return;
     UIView *multiView = LCPetMultitaskView();
     if (!self.superview || self.docked || _dragging ||
         LCPetManager.shared.panelOpen) return;
@@ -2165,12 +2339,16 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         if ((_pageScroll.isDragging || _pageScroll.isDecelerating) &&
             fabs(delta) > 0.5 && fabs(delta) < 200) { // 只在真滑动时算冲浪
             _surfing = YES;
-            if (!_walking) { // 站在桌面/图标上被页面带着走
+            if (!_walking && [self feetOnSurface]) {
+                // 只沿当前表面线（图标行顶/Dock 顶/胶囊顶）被页面带着走，
+                // x 钳在首末列中心之间，脚不进图标内部
                 CGPoint c = self.center;
                 c.x -= delta * 0.92;
-                CGRect host = self.superview.bounds;
-                c.x = MAX(50, MIN(c.x, host.size.width - 50));
+                CGFloat minX = [self standingCenterCol:0 row:1].x;
+                CGFloat maxX = [self standingCenterCol:3 row:1].x;
+                c.x = MAX(minX, MIN(c.x, maxX));
                 self.center = c;
+                _dockGuard = NO; _pillSleep = NO; // 已离开守卫/胶囊驻留点
             }
             if (!_walking) { // 跑动中 transform 归跑动，冲浪不抢
                 CGFloat tilt = MAX(-0.3, MIN(0.3, -delta / 60.0));
@@ -2178,10 +2356,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
             }
         } else if (_surfing && !_pageScroll.isDragging && !_pageScroll.isDecelerating) {
             _surfing = NO;
-            [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.5
-                initialSpringVelocity:4 options:0 animations:^{
-                    self.petView.transform = CGAffineTransformIdentity;
-                } completion:nil];
+            [self cleanupVisualState]; // 倾斜强制回正，不留 transform 残留
         }
         _lastOffsetX = off;
     }
@@ -2189,14 +2364,17 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     if (multiView && !_walking) {
         CGRect mf = [multiView convertRect:multiView.bounds toView:self.superview];
         CGPoint target = CGPointMake(mf.origin.x + mf.size.width * 0.75,
-            mf.origin.y - 65 * MAX(0.6, self.scale) + 8);
-        if (!_onMultiWin) { _onMultiWin = YES; _multiWin = multiView.window;
-            _walking = YES; NSUInteger gen = ++_iconGen;
+            mf.origin.y - [self petBottomOffset] + 8); // 脚踩小窗上边框
+        CGRect hostB = self.superview.bounds;
+        target.x = MAX(50, MIN(target.x, hostB.size.width - 50));
+        target.y = MAX(2 - [self petTopOffset], target.y); // 头不许出屏
+        if (!_onMultiWin) { _multiWin = multiView.window;
+            NSUInteger gen = [self beginIconAction];
             __weak LCPetOverlayView *weakSelf = self;
             LCPetLog([NSString stringWithFormat:@"multitask sit target=%.0f,%.0f", target.x, target.y]);
             [self hopToPoint:target gen:gen done:^{
                 LCPetOverlayView *st = weakSelf; if (!st) return;
-                [st finishIconPlay:gen]; st->_onMultiWin = YES; }];
+                [st finishIconPlay:gen keepDockGuard:NO keepMulti:YES keepFolder:NO]; }];
             [self showBubble:@"坐这看风景~" seconds:1.8];
         } else if (hypot(target.x - self.center.x, target.y - self.center.y) > 4) {
             // 1s 轮询+线性动画平滑跟随，不必高频扫描
@@ -2205,13 +2383,12 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                         UIViewAnimationOptionBeginFromCurrentState
                 animations:^{ self.center = target; } completion:nil];
         }
-    } else if (_onMultiWin && !multiView) {
-        _onMultiWin = NO; _multiWin = nil;
+    } else if (_onMultiWin && !multiView && !_walking) {
+        _multiWin = nil;
         LCPetLog(@"multitask closed drop");
-        CGPoint down = self.center; down.y += 110; // 窗口关了掉下来
-        CGRect host = self.superview.bounds;
-        down.y = MIN(down.y, host.size.height - 170);
-        _walking = YES; NSUInteger gen = ++_iconGen;
+        // 窗口关了掉到最近图标顶（旧版直落 110pt 常落进图标内部）
+        CGPoint down = [self nearestStandingCenterToPoint:self.center];
+        NSUInteger gen = [self beginIconAction];
         __weak LCPetOverlayView *weakSelf = self;
         [self hopToPoint:down gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
         [self showBubble:@"哎哟！" seconds:1.5];
@@ -2227,36 +2404,18 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     BOOL folder = NO, edit = NO; int count = 0;
     [self scanA11y:home depth:0 count:&count folder:&folder edit:&edit];
     if (folder && !_folderOpen && !_walking) {
-        _folderOpen = YES;
-        CGRect host = self.superview.bounds;
-        CGPoint center = CGPointMake(host.size.width / 2, host.size.height * 0.46);
-        _walking = YES; NSUInteger gen = ++_iconGen;
+        // 文件夹打开：不钻入不挤压（槽位不可识别），躲到边列图标顶看
+        NSInteger c, r; [self nearestSlotCol:&c row:&r];
+        NSUInteger gen = [self beginIconAction];
         __weak LCPetOverlayView *weakSelf = self;
-        [self hopToPoint:center gen:gen done:^{
-            LCPetOverlayView *st = weakSelf;
-            if (!st || st->_iconGen != gen) return;
-            [UIView animateWithDuration:0.3 animations:^{
-                st.petView.transform = CGAffineTransformMakeScale(0.6, 0.42);
-            }];
-            CAKeyframeAnimation *wig = [CAKeyframeAnimation
-                animationWithKeyPath:@"transform.rotation.z"];
-            wig.values = @[@0, @0.16, @-0.16, @0.12, @-0.12, @0];
-            wig.duration = 1.2; wig.repeatCount = HUGE_VALF;
-            [st.petView.layer addAnimation:wig forKey:@"folderSqueeze"];
-            [st showBubble:@"挤死我啦！" seconds:2];
-            st->_walking = NO; // 保持挤压直到文件夹关闭/触摸
+        [self hopToPoint:[self standingCenterCol:(c < 2 ? 3 : 0) row:r] gen:gen done:^{
+            LCPetOverlayView *st = weakSelf; if (!st) return;
+            [st finishIconPlay:gen keepDockGuard:NO keepMulti:NO keepFolder:YES];
+            [st showBubble:@"文件夹里挤不下我啦" seconds:1.8];
         }];
     } else if (!folder && _folderOpen) {
         _folderOpen = NO;
-        [self.petView.layer removeAnimationForKey:@"folderSqueeze"];
-        [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.35
-            initialSpringVelocity:8 options:0 animations:^{
-                self.petView.transform = CGAffineTransformIdentity;
-            } completion:nil];
-        CGPoint out = self.center; out.y -= 120; // 关文件夹被弹出来
-        _walking = YES; NSUInteger gen = ++_iconGen;
-        __weak LCPetOverlayView *weakSelf = self;
-        [self hopToPoint:out gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
+        [self cleanupVisualState];
         [self showBubble:@"呼，出来啦！" seconds:1.8];
     }
     if (edit && !_editMode) {
@@ -2266,38 +2425,21 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         jig.values = @[@-0.05, @0.05, @-0.05];
         jig.duration = 0.28; jig.repeatCount = HUGE_VALF;
         [self.petView.layer addAnimation:jig forKey:@"editJiggle"];
-        if (!_walking) { // 躲到边上看
-            _walking = YES; NSUInteger gen = ++_iconGen;
+        if (!_walking) { // 躲到边列图标顶看
+            NSUInteger gen = [self beginIconAction];
             NSInteger c, r; [self nearestSlotCol:&c row:&r];
             __weak LCPetOverlayView *weakSelf = self;
-            [self hopToPoint:[self overlayCenterStandingOnSlotCol:(c < 2 ? 3 : 0) row:r]
+            [self hopToPoint:[self standingCenterCol:(c < 2 ? 3 : 0) row:r]
                 gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
         }
         [self showBubble:@"图标在抖，我也抖！" seconds:1.8];
     } else if (!edit && _editMode) {
         _editMode = NO;
-        [self.petView.layer removeAnimationForKey:@"editJiggle"];
+        [self cleanupVisualState]; // editJiggle 随 _editMode 关闭一并清除
     }
 }
-- (void)stopWalk { // 用户触摸立即停（含图标互动），停在当前位置坐好
-    _dockGuard = NO; _pillSleep = NO; _onMultiWin = NO;
-    [self.petView.layer removeAnimationForKey:@"folderSqueeze"];
-    if (_folderOpen) { _folderOpen = NO;
-        self.petView.transform = CGAffineTransformIdentity; }
-    if (!_walking) return;
-    _walking = NO;
-    _iconGen++; // 作废图标互动后续序列
-    CALayer *pres = self.layer.presentationLayer;
-    if (pres) self.center = pres.position;
-    [self.layer removeAllAnimations];
-    [self.petView.layer removeAnimationForKey:@"squeezeWiggle"];
-    [self.petView.layer removeAnimationForKey:@"iconPeek"];
-    [self.petView.layer removeAnimationForKey:@"folderSqueeze"];
-    _folderOpen = NO;
-    self.petView.layer.mask = nil;
-    self.petView.transform = CGAffineTransformIdentity;
-    [self.petView endWalkAndSit];
-}
+// stopWalk 已统一为 interruptCurrentActionPreservingSurface:NO（见状态机段）；
+// 旧版 !_walking 早退在清 mask 之前，是 entry 探头下半身透明永不恢复的根因。
 - (void)blink {
     if (self.hidden || !self.window || self.docked) return; // 贴边/隐藏不眨眼省电
     if (self.petView.expression == LCPetExprSleeping) return;
@@ -2460,17 +2602,55 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [self.petView setNeedsDisplay];
 }
 #pragma mark 手势
+// pan 与长按可同时识别：pan 先 Began 不许判长按失败；谁先达成条件谁赢，
+// 输家被禁用到本次触摸结束。点按/双击已 require 长按失败。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return (g == _panGR && other == _longPressGR) ||
+           (g == _longPressGR && other == _panGR);
+}
+// 触摸落下先冻结跑动（保留驻留标记供点按判定），宠物不再从手指下跑掉，
+// 长按位置才稳定；菜单/拖动/点按的最终判定仍由各 recognizer 决定。
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    if (_walking || _surfing || _folderOpen)
+        [self interruptCurrentActionPreservingSurface:YES];
+    else if (self.layer.animationKeys.count > 0) {
+        // 宿主躲避/贴边/小窗跟随动画中被触摸：冻结呈现位置，菜单/拖动不追赶
+        CALayer *pres = self.layer.presentationLayer;
+        CGPoint frozen = pres ? pres.position : self.center;
+        [self.layer removeAllAnimations];
+        self.center = frozen;
+        [self cleanupVisualState];
+    } else [self reconcileVisualState];
+}
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    _panGR.enabled = YES; _longPressGR.enabled = YES; // 兜底恢复被禁用的一方
+}
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    _panGR.enabled = YES; _longPressGR.enabled = YES;
+    _longPressActive = NO;
+    if (!_dragging) [self cleanupVisualState];
+}
+- (BOOL)longPressJustFired {
+    return _longPressActive ||
+           NSDate.date.timeIntervalSince1970 - _lastLongPressAt < 0.8;
+}
 - (void)onTap:(UITapGestureRecognizer *)g {
+    if ([self longPressJustFired]) return; // 长按已弹菜单，松手不算点按
     if (_dockGuard) { // Dock守卫点它开面板
-        _dockGuard = NO; [self stopWalk]; [self hideRadialMenu];
+        [self stopWalk]; [self hideRadialMenu];
         [LCPetManager.shared showPanel]; return;
     }
-    if (_pillSleep) { // 搜索胶囊上被吵醒，跳开
-        _pillSleep = NO; [self stopWalk];
-        CGPoint up = self.center; up.y -= 90; up.x += arc4random_uniform(2) ? 60 : -60;
-        _walking = YES; NSUInteger gen = ++_iconGen;
+    if (_pillSleep) { // 搜索胶囊上被吵醒，跳上底行图标顶
+        [self stopWalk];
+        NSInteger c, r; [self nearestSlotCol:&c row:&r];
+        NSUInteger gen = [self beginIconAction];
         __weak LCPetOverlayView *weakSelf = self;
-        [self hopToPoint:up gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
+        [self hopToPoint:[self standingCenterCol:c row:5] gen:gen
+                   done:^{ [weakSelf finishIconPlay:gen]; }];
         [self showBubble:@"唔…被吵醒了" seconds:1.6];
         return;
     }
@@ -2480,17 +2660,30 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [LCPetManager.shared petTouched];
 }
 - (void)onDoubleTap:(UITapGestureRecognizer *)g {
+    if ([self longPressJustFired]) return;
     [self stopWalk];
     [self hideRadialMenu];
     [LCPetManager.shared showPanel]; // 双击仍开完整面板
 }
 - (void)onLongPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    [self stopWalk];
-    if (LCPetManager.shared.desktopOnlyHidesPet) return;
-    if (self.radialView && !self.radialView.hidden) { [self hideRadialMenu]; return; }
-    if (self.docked) [self undock];
-    [self showRadialMenu];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        _longPressActive = YES;
+        _lastLongPressAt = NSDate.date.timeIntervalSince1970;
+        _panGR.enabled = NO; // 本次触摸 pan 出局，松手/取消时恢复
+        _dragging = NO;
+        [self stopWalk]; // 跑动中长按：先停跑全清，再弹菜单（位置已冻结）
+        if (LCPetManager.shared.desktopOnlyHidesPet) return;
+        if (self.radialView && !self.radialView.hidden) {
+            [self hideRadialMenu]; return;
+        }
+        if (self.docked) [self undock];
+        [self showRadialMenu];
+    } else if (g.state == UIGestureRecognizerStateEnded ||
+               g.state == UIGestureRecognizerStateCancelled ||
+               g.state == UIGestureRecognizerStateFailed) {
+        _longPressActive = NO;
+        _panGR.enabled = YES;
+    }
 }
 // 扇形照顾菜单：无背景、无文字，纯 SF Symbols 图标；
 // 宠物在右半屏朝左展开、左半屏朝右，上下贴边时扇面竖直夹取。
@@ -2498,6 +2691,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     UIView *host = self.superview;
     if (!host) return;
     [self hideRadialMenu];
+    [self cleanupVisualState]; // 菜单展开时宠物本体必须完整不透明
     UIView *backdrop = [[UIView alloc] initWithFrame:host.bounds];
     backdrop.backgroundColor = UIColor.clearColor; // 无背景，仅收点击
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
@@ -2565,46 +2759,55 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     self.radialView = nil;
     [UIView animateWithDuration:0.18 animations:^{ v.alpha = 0; }
         completion:^(BOOL done) { [v removeFromSuperview]; }];
+    [self reconcileVisualState];
 }
-- (void)onRadialBackdropTap:(UITapGestureRecognizer *)g { [self hideRadialMenu]; }
+- (void)onRadialBackdropTap:(UITapGestureRecognizer *)g {
+    [self hideRadialMenu];
+    [self cleanupVisualState];
+}
 - (void)onRadialButton:(UIButton *)b {
     NSInteger act = b.tag;
     [self hideRadialMenu];
+    [self stopWalk]; // 照顾动作/设置面板前全清，不带跑动残留
     if (act < 0) [LCPetManager.shared showPanel]; // 设置=完整面板
     else [LCPetManager.shared performAction:act];
 }
 - (void)onPan:(UIPanGestureRecognizer *)g {
     CGPoint t = [g translationInView:self.superview];
     if (g.state == UIGestureRecognizerStateBegan) {
-        [self stopWalk];
-        _dragging = NO; _panStartCenter = self.center; _panStartTranslation = t;
+        // 不 stopWalk：touchesBegan 已冻结；此处抢停会让长按判定被拖动误触发
+        _dragging = NO; _panMoved = 0;
+        _panStartCenter = self.center; _panStartTranslation = t;
         return;
     }
     if (g.state == UIGestureRecognizerStateChanged) {
-        CGFloat dist = hypot(t.x - _panStartTranslation.x, t.y - _panStartTranslation.y);
-        if (!_dragging && dist < 10) {
-            // 抚摸：跟随滑动方向摇摆，爱心沿轨迹冒
-            CGFloat sway = MAX(-0.22, MIN(0.22, t.x / 160.0));
-            self.petView.transform = CGAffineTransformConcat(
-                CGAffineTransformMakeScale(1.05, 0.95),
-                CGAffineTransformMakeRotation(sway));
+        if ([self longPressJustFired]) return; // 长按已赢，pan 本次出局
+        CGFloat dist = hypot(t.x - _panStartTranslation.x,
+                             t.y - _panStartTranslation.y);
+        _panMoved = MAX(_panMoved, dist);
+        if (!_dragging && dist < 20) {
+            // 未达拖动阈值：可能是长按漂移/抚摸，只冒爱心，不写 transform
             NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-            if (now - _lastHeartAt > 0.28) {
+            if (dist >= 6 && now - _lastHeartAt > 0.28) {
                 _lastHeartAt = now;
                 [self spawnSymbols:@"♥" color:[UIColor systemPinkColor] count:1];
             }
             return;
         }
         if (!_dragging) {
+            // 0.42s 内移动>=20pt 判定拖动：长按本次出局，菜单不误弹
+            _longPressGR.enabled = NO;
             [self hideRadialMenu];
+            [self stopWalk];
             _dragging = YES;
-            self.petView.transform = CGAffineTransformIdentity;
             [self undock];
             if (self.superview) [self.superview bringSubviewToFront:self];
+            _panStartCenter = self.center; // 以判定瞬间位置为拖动原点，无跳变
+            _panStartTranslation = t;
         }
-        // 跟随手指位移（无延迟），同时倾斜+四脚挣扎感：按速度倾、轻微摆动缩放
-        self.center = CGPointMake(_panStartCenter.x + t.x,
-                                  _panStartCenter.y + t.y);
+        // 跟随手指位移（无延迟），同时倾斜+四脚挣扎感
+        self.center = CGPointMake(_panStartCenter.x + t.x - _panStartTranslation.x,
+                                  _panStartCenter.y + t.y - _panStartTranslation.y);
         CGFloat vx = [g velocityInView:self.superview].x;
         CGFloat tilt = MAX(-0.28, MIN(0.28, vx / 1600.0)) +
             sin(NSDate.date.timeIntervalSince1970 * 18) * 0.06;
@@ -2614,62 +2817,69 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
             CGAffineTransformMakeRotation(tilt));
         return;
     }
-    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+    if (g.state == UIGestureRecognizerStateEnded ||
+        g.state == UIGestureRecognizerStateCancelled ||
+        g.state == UIGestureRecognizerStateFailed) {
+        _longPressGR.enabled = YES;
+        if ([self longPressJustFired]) { // 长按松手：不结算抚摸、不贴边
+            _dragging = NO;
+            [self cleanupVisualState];
+            return;
+        }
         BOOL wasDragging = _dragging;
         _dragging = NO;
-        if (wasDragging) { // 松手落地 squash 弹一下再回正
-            [UIView animateWithDuration:0.1 animations:^{
-                self.petView.transform = CGAffineTransformMakeScale(1.16, 0.82);
-            } completion:^(BOOL done) {
-                [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.35
-                    initialSpringVelocity:6 options:0
-                    animations:^{ self.petView.transform = CGAffineTransformIdentity; }
-                    completion:nil];
-            }];
-        } else {
-            [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.5
-                initialSpringVelocity:4 options:0
-                animations:^{ self.petView.transform = CGAffineTransformIdentity; } completion:nil];
+        [self cleanupVisualState]; // 拖动倾斜/抚摸残留强制回正
+        if (wasDragging) {
+            [self squash:1.16 scaleY:0.82 rotation:0]; // 落地弹一下（完成回正）
+            [self dockIfNearEdge];
+        } else if (g.state == UIGestureRecognizerStateEnded && _panMoved >= 6) {
+            [LCPetManager.shared petTouched]; // 抚摸滑动结算一次（静止点按走 tap）
         }
-        if (wasDragging) [self dockIfNearEdge];
-        else [LCPetManager.shared petTouched]; // 抚摸结束结算一次
     }
 }
 - (void)dockIfNearEdge {
-    if (!self.superview) return;
+    if (!self.superview) { [self cleanupVisualState]; return; }
     CGFloat w = self.superview.bounds.size.width;
-    CGFloat petCenterX = self.frame.origin.x + self.frame.size.width / 2;
+    CGFloat petCenterX = self.center.x;
+    [_peekTimer invalidate]; _peekTimer = nil;
     if (petCenterX < 66 || petCenterX > w - 66) {
         self.docked = YES; self.dockedLeft = petCenterX < w / 2;
         CGFloat targetPetX = self.dockedLeft ? 20 : w - 20;
+        // 贴边后稳定半隐藏：alpha 只由 docked 决定，不自动探头
         [UIView animateWithDuration:0.35 animations:^{
             CGRect f = self.frame;
             f.origin.x = targetPetX - self.frame.size.width / 2;
-            f.origin.y = MAX(40, MIN(f.origin.y, self.superview.bounds.size.height - 170));
+            f.origin.y = MAX(40, MIN(f.origin.y,
+                                     self.superview.bounds.size.height - 170));
             self.frame = f; self.alpha = 0.6;
         }];
-        // 贴边后稳定半隐藏：不自动探头，只有点按/长按/拖动才展开
-        [_peekTimer invalidate]; _peekTimer = nil;
     } else {
+        self.docked = NO;
+        [self cleanupVisualState]; // alpha=1/mask 清/transform 回正
         [UIView animateWithDuration:0.25 animations:^{
             CGRect f = self.frame;
             f.origin.x = MAX(-30, MIN(f.origin.x, w - 130));
-            f.origin.y = MAX(10, MIN(f.origin.y, self.superview.bounds.size.height - 160));
-            self.frame = f; self.alpha = 1;
+            f.origin.y = MAX(10, MIN(f.origin.y,
+                                     self.superview.bounds.size.height - 160));
+            self.frame = f;
         }];
     }
 }
 - (void)undock {
-    if (!self.docked) return;
+    if (!self.docked) { [self reconcileVisualState]; return; }
     self.docked = NO;
     [_peekTimer invalidate]; _peekTimer = nil;
-    [self.layer removeAllAnimations]; // 清掉贴边动画残留，展开不抖
+    CALayer *pres = self.layer.presentationLayer;
+    CGPoint frozen = pres ? pres.position : self.center;
+    [self.layer removeAllAnimations]; // 清贴边动画，展开不抖、不跳终点
+    self.center = frozen;
+    [self cleanupVisualState]; // alpha 立即回 1（旧版无 superview 时 alpha 卡 0.6）
     if (!self.superview) return;
     CGFloat w = self.superview.bounds.size.width;
     [UIView animateWithDuration:0.3 animations:^{
         CGRect f = self.frame;
         f.origin.x = self.dockedLeft ? 6 : w - self.frame.size.width - 6;
-        self.frame = f; self.alpha = 1;
+        self.frame = f;
     }];
 }
 @end
@@ -3278,6 +3488,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
             // 宿主任何输入场景（设置搜索等）：宠物让开，不压键盘不抢触摸
             LCPetManager *m = LCPetManager.shared;
             if (m.petWindow) m.petWindow.hidden = YES;
+            [m.overlay hideRadialMenu];
+            [m.overlay stopWalk];
             [m.overlay stopSceneWatch];
         }];
     [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardWillHideNotification
@@ -3290,6 +3502,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (void)ensureOverlay {
     if (!self.overlay) return;
     if (self.panelOpen) { // 面板期间零扫描零轮询，宠物窗藏起不压面板
+        if (self.overlay.walking) [self.overlay stopWalk];
         self.overlay.hidden = YES;
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
@@ -3298,6 +3511,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     if (self.desktopOnlyHidesPet) {
         // 仅桌面显示：guest 从不 attach/显示（全路径守卫，杜绝闪现）
         [self.overlay hideRadialMenu];
+        if (self.overlay.walking) [self.overlay stopWalk];
         self.overlay.hidden = YES; // 只隐藏不摘除，回桌面 ensure 直接恢复
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
@@ -3337,15 +3551,15 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [host bringSubviewToFront:self.overlay];
     // 位置只在互动/摆放/拖动时变：ensure 不周期写 frame（旧 clamp 与顶部槽位打架上下跳）
     CGRect f = self.overlay.frame;
-    if (!self.overlay.walking && b.size.width > 0 && b.size.height > 0) {
+    if (!self.overlay.walking && !self.overlay.dragging &&
+        b.size.width > 0 && b.size.height > 0) {
         CGRect nf = f;
         nf.origin.x = MAX(-110, MIN(f.origin.x, b.size.width - 50));
         nf.origin.y = MAX(-80, MIN(f.origin.y, b.size.height - 80));
         if (nf.origin.x != f.origin.x || nf.origin.y != f.origin.y) self.overlay.frame = nf;
     }
     if (self.overlay.scale != self.petScale) [self.overlay applyScale:self.petScale];
-    if (!self.overlay.docked && !self.overlay.walking)
-        self.overlay.alpha = 1; // 非贴边必须不透明；旧 MAX(...,0.85) 留半透明残留
+    [self.overlay reconcileVisualState]; // mask/alpha/transform 残留安全网（<=1s 自愈）
     // 读档完成前保持隐藏，刷新后再由 ensure/claim 决定显示
     self.overlay.hidden = !_saveLoaded || self.panelOpen;
     if (!self.overlay.hidden) {
@@ -3389,6 +3603,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 st->_farewellPending = NO;
                 if (st.desktopOnlyHidesPet) {
                     [st.overlay hideRadialMenu];
+                    [st.overlay stopWalk];
                     st.overlay.hidden = YES;
                     if (st.petWindow) st.petWindow.hidden = YES;
                 }
@@ -3397,6 +3612,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         }
         if (!_awaySince) _awaySince = NSDate.date.timeIntervalSince1970;
         [self.overlay hideRadialMenu];
+        if (self.overlay.walking) [self.overlay stopWalk];
         self.overlay.hidden = YES; // 仅桌面：App内隐藏不摘除
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
@@ -3426,8 +3642,10 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     }
 }
 - (void)onResignActive {
-    // 后台全停省电：场景轮询停、帧动画停（回前台续播不重播 intro）
+    // 后台全停省电：场景轮询停、动作打断全清、帧动画停（回前台续播不重播 intro）
+    [self.overlay hideRadialMenu];
     [self.overlay stopSceneWatch];
+    [self.overlay stopWalk];
     [self.overlay.petView pauseAnim];
     if (!_awaySince) _awaySince = NSDate.date.timeIntervalSince1970;
     _wasHomeVisible = NO;
@@ -3444,6 +3662,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [self updateOffline:YES block:nil]; // 先读档（含 desktopOnly）再决定显示
     if (self.desktopOnlyHidesPet) {
         [self.overlay hideRadialMenu];
+        if (self.overlay.walking) [self.overlay stopWalk];
         self.overlay.hidden = YES; // 只隐藏不摘除，回桌面 ensure 直接恢复
         if (self.petWindow) self.petWindow.hidden = YES;
         return;
@@ -3560,6 +3779,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     UIViewController *top = LCPetTopVC();
     if (!top || top.presentedViewController) return;
     self.panelOpen = YES;
+    [self.overlay hideRadialMenu];
+    [self.overlay stopWalk]; // 设置打开先停动作全清，不与面板抢主线程/触摸
     [self.overlay stopSceneWatch]; // 面板期间零轮询/零扫描，绝不卡
     LCPetLog(@"panel-open scene-watch-stopped");
     self.overlay.hidden = YES;
