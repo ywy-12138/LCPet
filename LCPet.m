@@ -115,12 +115,22 @@ static NSString *LCPetDir(void) {
 static NSString *LCPetSavePath(void) { return [LCPetDir() stringByAppendingPathComponent:@"save.plist"]; }
 static NSString *LCPetClaimPath(void) { return [LCPetDir() stringByAppendingPathComponent:@"claim.plist"]; }
 static void LCPetLog(NSString *stage) {
+    // 省电/性能：相同日志 10s 内只写一次，文件超 256KB 截断，免频繁写盘
+    static NSString *lastStage; static NSTimeInterval lastAt; static int writes;
+    NSTimeInterval nowL = NSDate.date.timeIntervalSince1970;
+    if ([stage isEqualToString:lastStage] && nowL - lastAt < 10) return;
+    lastStage = [stage copy]; lastAt = nowL;
     @try {
         NSString *line = [NSString stringWithFormat:@"%@ stage=%@ process=%@ guest=%d\n",
             NSDate.date, stage, NSProcessInfo.processInfo.processName ?: @"?",
             LCPetIsGuestProcess()];
         static NSString *path; // 缓存：日志路径不变，免每次 createDirectory
         if (!path) path = [[LCPetDir() stringByAppendingPathComponent:@"diag.log"] copy];
+        if (++writes % 200 == 0) { // 偶尔查大小，超限清空防无限增长
+            NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+            if ([at[@"NSFileSize"] longLongValue] > 256 * 1024)
+                [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        }
         FILE *f = fopen(path.fileSystemRepresentation, "a");
         if (f) { fputs(line.UTF8String, f); fclose(f); }
     } @catch (NSException *e) {}
@@ -389,10 +399,66 @@ static NSTimeInterval LCPetCachedHomeAt;
 static UIWindow *LCPetHomeWindowCached(void) {
     // 0.35s 缓存：claim(0.5s)/ensure/场景轮询共用，免每秒几十次全窗口 VC 链扫描
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (now - LCPetCachedHomeAt < 0.35) return LCPetCachedHomeWin;
+    if (now - LCPetCachedHomeAt < 0.8) return LCPetCachedHomeWin;
     LCPetCachedHomeAt = now;
     LCPetCachedHomeWin = LCPetHomeWindow();
     return LCPetCachedHomeWin;
+}
+
+// 多任务小窗：personal 的小窗不是独立 UIWindow，而是宿主窗口内
+// DecoratedAppSceneViewController / VirtualWindowsHostView / LCWindowView
+// 承载的视图；旧版只扫 UIWindow 尺寸永远找不到。且主页链含 Multitask
+// 时被否决、desktopOnly 把宠物隐藏，pollScene 根本不跑=坐窗口边从未触发。
+static __weak UIView *LCPetCachedMultiView;
+static NSTimeInterval LCPetMultiScanAt;
+static void LCPetScanMulti(UIView *v, int depth, int *budget, UIView **best) {
+    if (!v || depth > 8 || *budget <= 0 || v.hidden || v.alpha < 0.05) return;
+    (*budget)--;
+    NSString *cn = NSStringFromClass(v.class);
+    if ([cn containsString:@"DecoratedAppScene"] ||
+        [cn containsString:@"VirtualWindowsHost"] ||
+        [cn containsString:@"LCWindowView"]) {
+        CGRect f = [v convertRect:v.bounds toView:nil];
+        CGSize sc = UIScreen.mainScreen.bounds.size;
+        if (f.size.width > 150 && f.size.height > 150 &&
+            (f.size.width < sc.width * 0.98 || f.size.height < sc.height * 0.92) &&
+            (!*best || f.size.width * f.size.height >
+             (*best).bounds.size.width * (*best).bounds.size.height))
+            *best = v;
+    }
+    for (UIView *sub in v.subviews) {
+        if (*budget <= 0) break;
+        LCPetScanMulti(sub, depth + 1, budget, best);
+    }
+}
+static UIView *LCPetMultitaskView(void) {
+    // 缓存视图：命中时只读 frame（近零开销）；未命中 1s 才重扫（限 400 节点）
+    UIView *cached = LCPetCachedMultiView;
+    if (cached && cached.window && !cached.hidden && cached.alpha > 0.05) return cached;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - LCPetMultiScanAt < 1.0) return nil;
+    LCPetMultiScanAt = now;
+    UIView *best = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.windowLevel != UIWindowLevelNormal || w.hidden) continue;
+            if ([NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) continue;
+            int budget = 400;
+            LCPetScanMulti(w, 0, &budget, &best);
+        }
+    }
+    LCPetCachedMultiView = best;
+    static BOOL wasFound;
+    if ((best != nil) != wasFound) {
+        wasFound = best != nil;
+        CGRect bf = [best convertRect:best.bounds toView:nil];
+        LCPetLog(best ? [NSString stringWithFormat:@"multitask found class=%@ frame=%.0f,%.0f %.0fx%.0f",
+                         NSStringFromClass(best.class),
+                         bf.origin.x, bf.origin.y, bf.size.width, bf.size.height]
+                      : @"multitask lost");
+    }
+    return best;
 }
 static BOOL LCPetIsLCHomeVisible(void) {
     // 回桌面不恢复根因：guest 的 AppScene VC 常驻主页链里（关掉App才消失），
@@ -444,6 +510,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)playExcitedWag;
 - (void)showPose:(NSString *)name seconds:(double)sec;
 - (void)startShibaIdle; // 待机自主小动作调度（20–45 秒随机一件小事）
+- (void)pauseAnim; // 后台暂停帧播放（保留状态，回前台续播）
+- (void)resumeAnimIfNeeded;
 - (void)finishRestore; // 首次读档恢复状态：直接进尾段 loop，不播 intro
 - (BOOL)playWalkFacingLeft:(BOOL)left; // 漫步：anim_walk 循环，缺失 stand+位移兜底
 - (void)endWalkAndSit; // 漫步结束/被打断：恢复朝向，回 idle 坐好
@@ -583,6 +651,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _animLooping = loop;
     _animFrames = [frames copy];
     _animFPS = MAX(1.0, fps);
+    if (_link) _link.preferredFramesPerSecond = (NSInteger)MIN(30, MAX(8, _animFPS + 4));
     _animThen = [then copy];
     _animIdx = 0;
     _animStartAt = NSDate.date.timeIntervalSince1970;
@@ -596,6 +665,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (void)startLink {
     if (_link) return;
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrameTick:)];
+    // 省电：帧动画只有 4-12fps，displaylink 不必 60/120Hz 空转
+    _link.preferredFramesPerSecond = (NSInteger)MIN(30, MAX(8, _animFPS + 4));
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 - (void)onFrameTick:(CADisplayLink *)link {
@@ -657,6 +728,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _stateKey = nil;
     [self updateShibaLayers]; // 回 idle 坐好
 }
+- (void)pauseAnim { [_link invalidate]; _link = nil; }
 - (void)stopAnim {
     _animGen++; // 作废待执行的完成回调
     [_link invalidate]; _link = nil; _animThen = nil;
@@ -960,7 +1032,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         }];
         }
     } else if ([key isEqualToString:@"idle"]) {
-        ok = [self playAnim:@"idle" from:0 to:1 fps:8 loop:YES pingPong:YES then:nil];
+        ok = [self playAnim:@"idle" from:0 to:1 fps:6 loop:YES pingPong:YES then:nil]; // idle 6fps 省电
     }
     if (!ok) { // 无帧动画（饿/脏或帧缺失）：静态 pose 兜底
         [self stopAnim];
@@ -1525,7 +1597,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     // 不叠加呼吸缩放：帧动画本身有呼吸，再缩放=上下抖
     [self.petView.layer removeAnimationForKey:@"breathe"];
     [_blinkTimer invalidate];
-    _blinkTimer = [NSTimer scheduledTimerWithTimeInterval:2.8 target:self
+    _blinkTimer = [NSTimer scheduledTimerWithTimeInterval:4.5 target:self
         selector:@selector(blink) userInfo:nil repeats:YES];
     [_hopTimer invalidate]; _hopTimer = nil; // 周期小跳=上下抖，取消
     // 待机自主小动作（站/挥爪/汪汪/跳/张望/哈欠），台词走气泡
@@ -1961,7 +2033,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (void)startSceneWatch {
     if (_sceneTimer) return;
     // 0.30s 足够跟翻页/小窗；旧 0.12s+全树遍历把主线程占满=设置页卡死
-    _sceneTimer = [NSTimer scheduledTimerWithTimeInterval:0.60 target:self
+    _sceneTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
         selector:@selector(pollScene) userInfo:nil repeats:YES];
 }
 - (void)stopSceneWatch {
@@ -2052,8 +2124,11 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (void)pollScene {
     [self installHostTouchMonitor];
     if (_hostInteracting) return; // 用户拖图标/编辑中：暂停一切扫描轮询，绝不抢主线程
-    if (self.hidden || !self.superview || self.docked || _dragging ||
-        LCPetManager.shared.panelOpen || LCPetManager.shared.desktopOnlyHidesPet) return;
+    UIView *multiView = LCPetMultitaskView();
+    if (!self.superview || self.docked || _dragging ||
+        LCPetManager.shared.panelOpen) return;
+    if ((self.hidden || LCPetManager.shared.desktopOnlyHidesPet) && !multiView) return;
+    if (multiView && self.hidden) self.hidden = NO; // 小窗出现即露面坐边
     UIWindow *home = LCPetHomeWindowCached();
     if (!home) return;
     // 翻页冲浪：分页 offset 变化时宠物跟随位移+倾斜。找不到分页 scroll 时
@@ -2090,36 +2165,29 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         }
         _lastOffsetX = off;
     }
-    // 多任务小窗：非主页、非宠物窗、尺寸明显小于全屏的可见窗口
-    UIWindow *multi = nil;
-    CGSize screen = UIScreen.mainScreen.bounds.size;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w == home || w.hidden || w.alpha < 0.05) continue;
-            if ([NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) continue;
-            if (w.bounds.size.width < screen.width * 0.92 &&
-                w.bounds.size.height < screen.height * 0.92 &&
-                w.bounds.size.width > 150)
-                multi = w;
-        }
-    }
-    if (multi && !_walking) {
-        CGRect mf = [multi convertRect:multi.bounds toView:self.superview];
+    // 多任务小窗：坐上边框、跟随移动缩放、关窗掉落（视图检测见 LCPetMultitaskView）
+    if (multiView && !_walking) {
+        CGRect mf = [multiView convertRect:multiView.bounds toView:self.superview];
         CGPoint target = CGPointMake(mf.origin.x + mf.size.width * 0.75,
             mf.origin.y - 65 * MAX(0.6, self.scale) + 8);
-        if (!_onMultiWin) { _onMultiWin = YES; _multiWin = multi;
+        if (!_onMultiWin) { _onMultiWin = YES; _multiWin = multiView.window;
             _walking = YES; NSUInteger gen = ++_iconGen;
             __weak LCPetOverlayView *weakSelf = self;
+            LCPetLog([NSString stringWithFormat:@"multitask sit target=%.0f,%.0f", target.x, target.y]);
             [self hopToPoint:target gen:gen done:^{
                 LCPetOverlayView *st = weakSelf; if (!st) return;
                 [st finishIconPlay:gen]; st->_onMultiWin = YES; }];
             [self showBubble:@"坐这看风景~" seconds:1.8];
         } else if (hypot(target.x - self.center.x, target.y - self.center.y) > 4) {
-            self.center = target; // 窗口移动跟随
+            // 1s 轮询+线性动画平滑跟随，不必高频扫描
+            [UIView animateWithDuration:0.9 delay:0
+                options:UIViewAnimationOptionCurveLinear |
+                        UIViewAnimationOptionBeginFromCurrentState
+                animations:^{ self.center = target; } completion:nil];
         }
-    } else if (_onMultiWin && !multi) {
+    } else if (_onMultiWin && !multiView) {
         _onMultiWin = NO; _multiWin = nil;
+        LCPetLog(@"multitask closed drop");
         CGPoint down = self.center; down.y += 110; // 窗口关了掉下来
         CGRect host = self.superview.bounds;
         down.y = MIN(down.y, host.size.height - 170);
@@ -2211,6 +2279,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [self.petView endWalkAndSit];
 }
 - (void)blink {
+    if (self.hidden || !self.window || self.docked) return; // 贴边/隐藏不眨眼省电
     if (self.petView.expression == LCPetExprSleeping) return;
     self.petView.blinking = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.13 * NSEC_PER_SEC)),
@@ -2994,7 +3063,9 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (BOOL)isGuest { return LCPetIsGuestProcess(); } // 动态重判，信号晚到也能纠正
 - (BOOL)desktopOnlyHidesPet {
-    return _desktopOnly && !LCPetIsLCHomeVisible(); // 主页窗口在才显示；guest进程无主页窗口
+    if (!_desktopOnly) return NO;
+    if (LCPetMultitaskView()) return NO; // 多任务小窗在：宠物坐窗口边，不隐藏
+    return !LCPetIsLCHomeVisible(); // 主页窗口在才显示；guest进程无主页窗口
 }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -3133,10 +3204,10 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     __block void (^claimLoop)(void) = nil;
     claimLoop = ^{
         [self onClaimTick];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), claimLoop);
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), claimLoop);
     LCPetLog(@"claim-loop-scheduled");
     __block void (^tickLoop)(void) = nil;
@@ -3280,7 +3351,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     { // 跟上 desktopOnly 开关（只读这一项）：1.5s 读一次存档，免 0.5s 文件 IO 抢主线程
         static NSTimeInterval lastDesktopRead;
         NSTimeInterval nowR = NSDate.date.timeIntervalSince1970;
-        if (nowR - lastDesktopRead >= 1.5) {
+        if (nowR - lastDesktopRead >= 3.0) {
             lastDesktopRead = nowR;
             NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:LCPetSavePath()];
             if (d[@"desktopOnly"]) _desktopOnly = [d[@"desktopOnly"] boolValue];
@@ -3330,11 +3401,14 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     } else {
         NSDictionary *claim = [NSDictionary dictionaryWithContentsOfFile:LCPetClaimPath()];
         NSTimeInterval ts = [claim[@"ts"] doubleValue];
-        BOOL guestActive = ts > 0 && NSDate.date.timeIntervalSince1970 - ts < 2.5;
+        BOOL guestActive = ts > 0 && NSDate.date.timeIntervalSince1970 - ts < 4.0;
         self.overlay.hidden = (!self.desktopOnly && guestActive) || self.panelOpen;
     }
 }
 - (void)onResignActive {
+    // 后台全停省电：场景轮询停、帧动画停（回前台续播不重播 intro）
+    [self.overlay stopSceneWatch];
+    [self.overlay.petView pauseAnim];
     if (!_awaySince) _awaySince = NSDate.date.timeIntervalSince1970;
     _wasHomeVisible = NO;
     [self updateOffline:NO block:nil];
@@ -3355,6 +3429,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         return;
     }
     [self ensureOverlay];
+    [self.overlay startSceneWatch];
+    [self.overlay.petView resumeAnimIfNeeded];
     NSTimeInterval awayB = _awaySince ? NSDate.date.timeIntervalSince1970 - _awaySince : 999;
     if (!self.panelOpen && (!_entryPlaced || awayB > 20)) {
         if ([self.overlay placeForEntry]) _entryPlaced = YES;
