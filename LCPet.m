@@ -278,6 +278,7 @@ static NSString *LCPetSkinName(NSInteger skin) {
 @property (nonatomic, copy) NSString *petName;
 @property (nonatomic) BOOL notificationsEnabled;
 @property (nonatomic) BOOL desktopOnly;
+@property (nonatomic) BOOL allowEmptyAreas; // 允许去没有图标的地方，默认开
 @property (nonatomic) BOOL isGuest;
 @property (nonatomic, strong) LCPetOverlayView *overlay;
 @property (nonatomic, strong) LCPetWindow *petWindow;
@@ -601,6 +602,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     BOOL _skipNextIntro;  // 恢复已持久化的 sleeping/sick：跳过 intro 直接尾段 loop
     CADisplayLink *_link; // 手动逐帧播放器（不用 animationImages，真机不播=PPT）
     double _animFPS; void (^_animThen)(void); NSInteger _animIdx;
+    NSString *_posture; // sit/stand/lie/roll/tail/peek/climb/back/walk/bath
+    NSMutableArray *_transitionQueue; BOOL _playingSegment;
+    NSUInteger _transitionToken;
 }
 + (NSString *)assetPath:(NSString *)name {
     // 递归搜 assets 子目录（用户解压帧包常多一层文件夹，顶层找不到就走静态图=PPT）
@@ -678,10 +682,20 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     for (NSString *key in _animCache.allKeys)
         if (![key isEqualToString:@"idle"] && ![key isEqualToString:name])
             [_animCache removeObjectForKey:key];
+    if (!_playingSegment) { // 直接播新动作作废旧过渡队列
+        [_transitionQueue removeAllObjects]; _transitionToken++;
+    }
     NSInteger n = (NSInteger)all.count;
-    NSInteger a = MAX(0, MIN(n - 1, (NSInteger)(n * from)));
-    NSInteger b = MAX(a + 1, MIN(n, (NSInteger)ceil(n * to)));
+    BOOL reverse = from > to; // from>to=倒放（如 stand 尾段倒放=坐下）
+    double lo = MIN(from, to), hi = MAX(from, to);
+    NSInteger a = MAX(0, MIN(n - 1, (NSInteger)(n * lo)));
+    NSInteger b = MAX(a + 1, MIN(n, (NSInteger)ceil(n * hi)));
     NSMutableArray *frames = [[all subarrayWithRange:NSMakeRange(a, b - a)] mutableCopy];
+    if (reverse) {
+        NSMutableArray *rev = [NSMutableArray array];
+        for (NSInteger i = (NSInteger)frames.count - 1; i >= 0; i--) [rev addObject:frames[i]];
+        frames = rev;
+    }
     if (pingPong && frames.count > 2)
         for (NSInteger i = (NSInteger)frames.count - 2; i >= 1; i--)
             [frames addObject:frames[i]];
@@ -711,6 +725,18 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
     (void)gen;
     _currentAnim = [name copy];
+    // 姿势跟踪：动作切换靠它决定中间过渡段，不硬切
+    if ([name isEqualToString:@"walk"]) _posture = @"walk";
+    else if ([name isEqualToString:@"play"]) _posture = @"roll";
+    else if ([name isEqualToString:@"sleep"]) _posture = from >= 0.8 ? @"lie" : @"yawn";
+    else if ([name isEqualToString:@"sick"]) _posture = @"lie";
+    else if ([name isEqualToString:@"stand"]) _posture = reverse ? @"sit" : @"stand";
+    else if ([name isEqualToString:@"tail"]) _posture = @"tail";
+    else if ([name isEqualToString:@"climb"]) _posture = @"climb";
+    else if ([name isEqualToString:@"back"]) _posture = @"back";
+    else if ([name isEqualToString:@"peek"]) _posture = @"peek";
+    else if ([name isEqualToString:@"bath"]) _posture = @"bath";
+    else _posture = @"sit"; // idle/wave/eat/frisbee 都是坐姿系
     _animLooping = loop;
     _animFrames = [frames copy];
     _animFPS = MAX(1.0, fps);
@@ -741,7 +767,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [link invalidate]; _link = nil;
         if (then) then();
         else if (NSDate.date.timeIntervalSince1970 >= _poseUntil) {
-            _stateKey = nil; [self updateShibaLayers];
+            // 一次性动作播完：经中间姿势回坐姿状态，不硬切
+            __strong LCPetView *strongSelf = self;
+            [self transitionToSitThen:^{
+                strongSelf->_stateKey = nil; [strongSelf updateShibaLayers];
+            }];
         }
         return;
     }
@@ -769,6 +799,69 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (remain > 0.5) return [NSString stringWithFormat:@"pose-playing-%.0fs", remain];
     return nil;
 }
+// 动作过渡队列：段=[name,from,to,fps,pingPong]，逐段播完再回调。
+// 打滚后先爬起、趴睡醒先伸懒腰、站到坐倒放 stand 段，任何切换经中间姿势。
+- (void)playSegments:(NSArray *)segs then:(void (^)(void))done {
+    if (!_transitionQueue) _transitionQueue = [NSMutableArray array];
+    [_transitionQueue removeAllObjects];
+    for (NSArray *seg in segs) [_transitionQueue addObject:seg];
+    NSUInteger token = ++_transitionToken;
+    double total = 0;
+    for (NSArray *seg in segs) {
+        NSArray *all = [self framesForAnim:seg[0]];
+        if (all) total += all.count * fabs([seg[2] doubleValue] - [seg[1] doubleValue])
+                          / MAX(1.0, [seg[3] doubleValue]);
+    }
+    _poseUntil = NSDate.date.timeIntervalSince1970 + total + 0.15;
+    __strong LCPetView *strongSelf = self;
+    __block void (^step)(void);
+    step = ^{
+        if (strongSelf->_transitionToken != token) return; // 被新动作取代
+        if (!strongSelf->_transitionQueue.count) {
+            strongSelf->_poseUntil = 0;
+            if (done) done();
+            return;
+        }
+        NSArray *seg = strongSelf->_transitionQueue.firstObject;
+        strongSelf->_transitionQueue =
+            [[strongSelf->_transitionQueue subarrayWithRange:
+                NSMakeRange(1, strongSelf->_transitionQueue.count - 1)] mutableCopy];
+        strongSelf->_playingSegment = YES;
+        BOOL ok = [strongSelf playAnim:seg[0] from:[seg[1] doubleValue]
+            to:[seg[2] doubleValue] fps:[seg[3] doubleValue] loop:NO
+            pingPong:[seg[4] boolValue] then:^{ step(); }];
+        strongSelf->_playingSegment = NO;
+        if (!ok) step(); // 帧缺失跳过该段，不卡队列
+    };
+    step();
+}
+// 回到坐姿 idle 前的中间姿势；已是坐姿直接回调
+- (void)transitionToSitThen:(void (^)(void))done {
+    NSArray *segs = nil;
+    if ([_posture isEqualToString:@"roll"]) // 打滚后先爬起来再坐
+        segs = @[@[@"stand", @0, @0.55, @10, @NO], @[@"idle", @0, @0.3, @8, @YES]];
+    else if ([_posture isEqualToString:@"lie"]) // 趴睡/生病醒来先伸懒腰再站起坐好
+        segs = @[@[@"sleep", @0, @0.22, @7, @YES], @[@"stand", @0, @0.55, @10, @NO]];
+    else if ([_posture isEqualToString:@"stand"]) // 站到坐：stand 段倒放
+        segs = @[@[@"stand", @1, @0.35, @12, @NO]];
+    else if ([_posture isEqualToString:@"climb"] ||
+             [_posture isEqualToString:@"back"] ||
+             [_posture isEqualToString:@"peek"])
+        segs = @[@[@"stand", @0, @0.5, @10, @NO]];
+    else if ([_posture isEqualToString:@"bath"]) // 洗完抖抖水再坐
+        segs = @[@[@"wave", @0.375, @0.625, @12, @NO]];
+    else if ([_posture isEqualToString:@"tail"] ||
+             [_posture isEqualToString:@"walk"] ||
+             [_posture isEqualToString:@"yawn"])
+        segs = @[@[@"idle", @0, @0.3, @8, @YES]];
+    if (!segs) { if (done) done(); return; }
+    LCPetLog([NSString stringWithFormat:@"transition posture=%@ segs=%lu",
+              _posture, (unsigned long)segs.count]);
+    [self playSegments:segs then:^{
+        _posture = @"sit";
+        if (done) done();
+    }];
+}
 - (BOOL)playWalkFacingLeft:(BOOL)left {
     // 朝左水平翻转帧图层（不碰 petView.transform，拖动/呼吸互不打架）
     CGAffineTransform flip = left ? CGAffineTransformMakeScale(-1, 1)
@@ -777,6 +870,16 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _poseUntil = NSDate.date.timeIntervalSince1970 + 30; // 漫步期间不被状态刷新打断
     if ([_currentAnim isEqualToString:@"walk"] && _animLooping && _link)
         return YES; // 已在跑：只翻向，绝不每段重启帧序列（旧版每 waypoint 重播=腿不动滑行）
+    if ([_posture isEqualToString:@"sit"] || [_posture isEqualToString:@"tail"]) {
+        // 坐到站先走 stand 帧再跑，不从坐姿硬切跑步
+        __strong LCPetView *strongSelf = self;
+        [self playSegments:@[@[@"stand", @0, @0.6, @16, @NO]] then:^{
+            [strongSelf playAnim:@"walk" from:0 to:1 fps:12 loop:YES
+                        pingPong:NO then:nil];
+            strongSelf->_poseUntil = NSDate.date.timeIntervalSince1970 + 30;
+        }];
+        return YES;
+    }
     if ([self playAnim:@"walk" from:0 to:1 fps:12 loop:YES pingPong:NO then:nil])
         return YES;
     // 素材未到：stand 帧往返 + overlay 位移，看起来像小步挪过去
@@ -800,8 +903,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
                    dispatch_get_main_queue(), ^{
         if (strongSelf->_animGen != gen) return; // 已被触摸/新动作取代
         strongSelf->_poseUntil = 0;
-        strongSelf->_stateKey = nil;
-        [strongSelf updateShibaLayers];
+        [strongSelf transitionToSitThen:^{
+            strongSelf->_stateKey = nil;
+            [strongSelf updateShibaLayers];
+        }];
     });
     return YES;
 }
@@ -940,13 +1045,19 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [self resumeAnimIfNeeded];
         return;
     }
-    if (sleepOrSick) _skipNextIntro = YES; // 从跑动切回睡/病：直接尾段
-    _stateKey = nil;
-    [self updateShibaLayers]; // 回 idle 坐好（或睡/病尾段）
+    if (sleepOrSick) { // 从跑动切回睡/病：直接尾段
+        _skipNextIntro = YES; _stateKey = nil; [self updateShibaLayers]; return;
+    }
+    __strong LCPetView *strongSelf = self;
+    [self transitionToSitThen:^{ // 打滚爬起/睡醒伸懒腰/站下坐下，再回 idle
+        strongSelf->_stateKey = nil;
+        [strongSelf updateShibaLayers];
+    }];
 }
 - (void)pauseAnim { [_link invalidate]; _link = nil; }
 - (void)stopAnim {
     _animGen++; // 作废待执行的完成回调
+    [_transitionQueue removeAllObjects]; _transitionToken++;
     [_link invalidate]; _link = nil; _animThen = nil;
     _currentAnim = nil;
     _animLooping = NO;
@@ -1222,9 +1333,19 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [self resumeAnimIfNeeded];
         return;
     }
+    NSString *prevKey = _stateKey;
     _stateKey = key;
     __strong LCPetView *strongSelf = self;
     BOOL ok = NO;
+    if ([key isEqualToString:@"idle"] &&
+        ([prevKey isEqualToString:@"sleep"] || [prevKey isEqualToString:@"sick"])) {
+        // 睡醒/病好：先伸懒腰站起来，再坐好 idle，不从趴姿硬切坐姿
+        _posture = @"lie";
+        [self transitionToSitThen:^{
+            strongSelf->_stateKey = nil; [strongSelf updateShibaLayers];
+        }];
+        return;
+    }
     if ([key isEqualToString:@"sleep"]) {
         if (skipIntro) { // 进程首次加载、存档已睡着：直接尾段呼吸 loop，不打哈欠
             ok = [self playAnim:@"sleep" from:0.82 to:1 fps:4 loop:YES pingPong:YES then:nil]; // 尾段呼吸，0.6 仍含趴下动作
@@ -1780,6 +1901,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (BOOL)feetOnSurface;
 - (CGPoint)tailSeatCenterForStanding:(CGPoint)standing; // 坐面贴边，尾巴悬空垂在边缘外
 - (NSArray *)largeFolderTiles;
+- (NSDictionary *)layoutSlotInfo; // occupied/empty 槽位 + 大文件夹 tile（布局存档）
+- (BOOL)randomSlotFrom:(NSArray *)slots col:(NSInteger *)oc row:(NSInteger *)orr;
+- (CGPoint)emptyStandingCenterCol:(NSInteger)c row:(NSInteger)r;
 - (CGPoint)multiSeatTargetForFrame:(CGRect)mf; // 小窗上边缘坐位（superview 坐标）
 - (void)startMultiFollow; // 拖小窗实时跟随（30Hz 只读 frame）
 - (void)stopMultiFollow; // 当前页大文件夹 tile rect 列表（布局存档解析，失败空）
@@ -2043,16 +2167,18 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     // 下半身与尾巴垂在图标/窗口正面外侧摆动（不是钻进图标，是挂在边上）
     return CGPointMake(standing.x, standing.y + 24 * MAX(0.6, self.scale));
 }
-// 大文件夹识别：读 App Group UserDefaults 的 ZCHomeScreenLayout（用户授权），
+// 桌面布局识别：读 App Group UserDefaults 的 ZCHomeScreenLayout（用户授权），
 // 解析 pages/folders/widgets，复刻 HomePageGrid 槽位填充（1x1 顺序游标、
-// 多格首个可放位置），只认 shape!=icon（wide/tall/large 或旧 isLarge）。
-// 任何解析失败返回空=不钻，绝不误钻普通 app 图标。30s 缓存，低开销。
-- (NSArray *)largeFolderTiles {
-    static NSArray *cached; static NSTimeInterval cachedAt; static NSInteger cachedPage = -1;
+// 多格首个可放位置）。occupied=有图标/文件夹/小组件的槽位 origin，
+// empty=没图标的槽位（blank 占位 + 未被占用的格子），tiles=大文件夹 rect
+// （只认 shape!=icon）。解析失败三者皆空，调用方降级不误判。30s 缓存。
+- (NSDictionary *)layoutSlotInfo {
+    static NSDictionary *cached; static NSTimeInterval cachedAt; static NSInteger cachedPage = -1;
     NSInteger page = _pageScroll ? _surfPage : 0;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if (cached && cachedPage == page && now - cachedAt < 30) return cached;
-    cached = @[]; cachedAt = now; cachedPage = page;
+    cached = @{@"occupied": @[], @"empty": @[], @"tiles": @[]};
+    cachedAt = now; cachedPage = page;
     @try {
         NSData *data = nil;
         Class utils = NSClassFromString(@"LCSharedUtils");
@@ -2085,6 +2211,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         NSMutableArray *occ = [NSMutableArray array];
         for (NSInteger i = 0; i < cols * rows; i++) [occ addObject:@NO];
         NSMutableArray *tiles = [NSMutableArray array];
+        NSMutableArray *occupied = [NSMutableArray array];
+        NSMutableArray *empty = [NSMutableArray array];
         NSInteger cursor = 0;
         LCPetIconLayout l = [self iconLayout];
         CGFloat colPitch = (self.superview.bounds.size.width -
@@ -2092,7 +2220,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         for (id raw in items) {
             if (![raw isKindOfClass:NSString.class]) continue;
             NSString *item = raw;
-            NSInteger sc = 1, sr = 1; BOOL isFolder = NO, isLargeFolder = NO;
+            NSInteger sc = 1, sr = 1; BOOL isFolder = NO, isLargeFolder = NO, isBlank = NO;
+            if ([item hasPrefix:@"blank:"]) isBlank = YES;
             if ([item hasPrefix:@"folder:"]) {
                 isFolder = YES;
                 NSDictionary *f = folders[[item substringFromIndex:7]];
@@ -2127,6 +2256,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 for (NSInteger dx = 0; dx < sc; dx++)
                     occ[(orow + dy) * cols + oc + dx] = @YES;
             if (sc == 1 && sr == 1) cursor = origin + 1;
+            if (isBlank) [empty addObject:@(origin)];
+            else [occupied addObject:@(origin)];
             if (isFolder && isLargeFolder) {
                 CGPoint tl = [self iconSlotCenterCol:oc row:orow];
                 CGRect rect = CGRectMake(tl.x - l.iconSize / 2,
@@ -2136,18 +2267,45 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 [tiles addObject:[NSValue valueWithCGRect:rect]];
             }
         }
-        cached = [tiles copy];
-        LCPetLog([NSString stringWithFormat:@"folder-tiles page=%ld count=%lu",
-                  (long)page, (unsigned long)cached.count]);
+        for (NSInteger i = 0; i < cols * rows; i++)
+            if (![occ[i] boolValue]) [empty addObject:@(i)];
+        cached = @{@"occupied": [occupied copy], @"empty": [empty copy],
+                   @"tiles": [tiles copy]};
+        LCPetLog([NSString stringWithFormat:
+            @"layout-slots page=%ld occupied=%lu empty=%lu folderTiles=%lu",
+            (long)page, (unsigned long)occupied.count,
+            (unsigned long)empty.count, (unsigned long)tiles.count]);
     } @catch (NSException *e) {
         LCPetLog(@"folder-tiles-parse-fail");
-        cached = @[];
+        cached = @{@"occupied": @[], @"empty": @[], @"tiles": @[]};
     }
     return cached;
 }
+- (NSArray *)largeFolderTiles { return [self layoutSlotInfo][@"tiles"]; }
+// 从槽位列表随机挑一个（优先 row>=1，首行顶太靠状态栏）；空列表返回 NO
+- (BOOL)randomSlotFrom:(NSArray *)slots col:(NSInteger *)oc row:(NSInteger *)orr {
+    NSMutableArray *ok = [NSMutableArray array];
+    for (NSNumber *n in slots) if (n.integerValue / 4 >= 1) [ok addObject:n];
+    if (!ok.count) ok = [slots mutableCopy];
+    if (!ok.count) return NO;
+    NSInteger idx = [ok[arc4random_uniform((uint32_t)ok.count)] integerValue];
+    *oc = idx % 4; *orr = idx / 4;
+    return YES;
+}
+// 站在没有图标的空槽位：脚底落在槽位下沿（像站在桌面空地上）
+- (CGPoint)emptyStandingCenterCol:(NSInteger)c row:(NSInteger)r {
+    c = MAX(0, MIN(3, c)); r = MAX(0, MIN(5, r));
+    LCPetIconLayout l = [self iconLayout];
+    CGPoint slot = [self iconSlotCenterCol:c row:r];
+    return CGPointMake(slot.x, slot.y + l.iconSize / 2 - [self petBottomOffset] + 6);
+}
 - (void)nearestSlotCol:(NSInteger *)oc row:(NSInteger *)orr {
     CGFloat best = 1e9; *oc = 0; *orr = 1;
+    // 关闭「允许去空地」：只认有图标的槽位（解析失败降级为全部槽位）
+    NSArray *occ = LCPetManager.shared.allowEmptyAreas
+        ? nil : [self layoutSlotInfo][@"occupied"];
     for (NSInteger r = 1; r < 6; r++) for (NSInteger c = 0; c < 4; c++) {
+        if (occ.count && ![occ containsObject:@(r * 4 + c)]) continue;
         CGPoint t = [self standingCenterCol:c row:r];
         CGFloat d = hypot(t.x - self.center.x, t.y - self.center.y);
         if (d < best) { best = d; *oc = c; *orr = r; }
@@ -2155,7 +2313,10 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (CGPoint)nearestStandingCenterToPoint:(CGPoint)pt {
     CGFloat best = 1e9; CGPoint out = [self standingCenterCol:0 row:1];
+    NSArray *occ = LCPetManager.shared.allowEmptyAreas
+        ? nil : [self layoutSlotInfo][@"occupied"];
     for (NSInteger r = 1; r < 6; r++) for (NSInteger c = 0; c < 4; c++) {
+        if (occ.count && ![occ containsObject:@(r * 4 + c)]) continue;
         CGPoint t = [self standingCenterCol:c row:r];
         CGFloat d = hypot(t.x - pt.x, t.y - pt.y);
         if (d < best) { best = d; out = t; }
@@ -2308,10 +2469,46 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     uint32_t roll = arc4random_uniform(100);
     LCPetLog([NSString stringWithFormat:@"iconplay-decision play roll=%u expr=%ld stateKey=%@",
               roll, (long)self.petView.expression, self.petView.debugStateKey]);
-    if (roll < 45) { // 长跑：只沿图标行顶/Dock 顶水平跑，换行抛物线跳，脚不进图标内部
+    if (roll < 45 && !LCPetManager.shared.allowEmptyAreas) {
+        // 关闭空地：只在图标顶活动，从一个图标跳到另一个图标（抛物线连跳）
+        NSArray *occ = [self layoutSlotInfo][@"occupied"];
+        NSMutableArray *slots = [NSMutableArray array];
+        for (NSNumber *n in occ) if (n.integerValue / 4 >= 1) [slots addObject:n];
+        if (slots.count < 2) { // 解析不到占用：降级最近图标顶跳一下
+            [self hopToPoint:[self nearestStandingCenterToPoint:self.center]
+                         gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
+            return YES;
+        }
+        // 随机起点后按槽位顺序连跳 4-7 个图标，绕回开头
+        for (NSUInteger i = 0; i < slots.count; i++) // 简单冒泡，按槽位顺序连跳
+            for (NSUInteger j = i + 1; j < slots.count; j++)
+                if ([slots[j] integerValue] < [slots[i] integerValue]) {
+                    id tmp = slots[i]; slots[i] = slots[j]; slots[j] = tmp;
+                }
+        NSUInteger start = arc4random_uniform((uint32_t)slots.count);
+        NSInteger hops = 4 + arc4random_uniform(4);
+        __block NSInteger hopIdx = 0;
+        __block __weak void (^weakHop)(void) = nil;
+        void (^hopStep)(void) = ^{
+            LCPetOverlayView *st = weakSelf;
+            if (!st || st->_iconGen != gen) return;
+            if (hopIdx >= hops || ![st iconPlayGuardOK]) {
+                [st finishIconPlay:gen]; return;
+            }
+            NSInteger idx = [slots[(start + hopIdx) % slots.count] integerValue];
+            hopIdx++;
+            [st hopToPoint:[st standingCenterCol:idx % 4 row:idx / 4]
+                       gen:gen done:^{ if (weakHop) weakHop(); }];
+        };
+        weakHop = hopStep;
+        _runStep = hopStep;
+        LCPetLog([NSString stringWithFormat:@"iconplay-icon-hops hops=%ld occupied=%lu",
+                  (long)hops, (unsigned long)slots.count]);
+        hopStep();
+    } else if (roll < 45) { // 长跑：沿图标行顶/Dock 顶/空地水平跑，换行抛物线跳
         // 路线=一串水平段终点（行顶线两端列中心）；段间 y 不同先跳再跑
         NSMutableArray *segs = [NSMutableArray array];
-        uint32_t route = arc4random_uniform(3);
+        uint32_t route = arc4random_uniform(4);
         if (route == 0) { // 沿 2-3 行图标顶来回跑
             NSInteger r0 = 1 + arc4random_uniform(3); // 1..3
             NSInteger rows = 2 + arc4random_uniform(2);
@@ -2326,6 +2523,22 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
             for (NSInteger i = 0; i < 4; i++)
                 [segs addObject:[NSValue valueWithCGPoint:
                     [self dockStandingCenterCol:(i % 2 ? 0 : 3)]]];
+        } else if (route == 3) { // 桌面空地：沿没图标的槽位来回跑（开关开才有）
+            NSArray *empty = [self layoutSlotInfo][@"empty"];
+            NSMutableArray *pts = [NSMutableArray array];
+            for (NSNumber *n in empty) {
+                NSInteger idx = n.integerValue;
+                if (idx / 4 >= 1)
+                    [pts addObject:[NSValue valueWithCGPoint:
+                        [self emptyStandingCenterCol:idx % 4 row:idx / 4]]];
+            }
+            if (pts.count >= 2) {
+                for (NSInteger i = 0; i < MIN(6, (NSInteger)pts.count); i++)
+                    [segs addObject:pts[i % pts.count]];
+            } else { // 当前页没空位：退回行顶跑
+                [segs addObject:[NSValue valueWithCGPoint:[self standingCenterCol:3 row:3]]];
+                [segs addObject:[NSValue valueWithCGPoint:[self standingCenterCol:0 row:3]]];
+            }
         } else { // 行顶 -> 下一行顶 -> Dock 顶，全水平段+跳换行
             NSArray *lanes = @[@1, @3];
             for (NSNumber *rn in lanes) {
@@ -2379,6 +2592,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         } else runStep();
     } else if (roll < 54) { // 图标顶趴睡一会儿，醒来跳到相邻图标顶
         NSInteger sc2 = arc4random_uniform(4), sr2 = 1 + arc4random_uniform(5);
+        if (!LCPetManager.shared.allowEmptyAreas)
+            [self randomSlotFrom:[self layoutSlotInfo][@"occupied"] col:&sc2 row:&sr2];
         [self hopToPoint:[self standingCenterCol:sc2 row:sr2] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
@@ -2390,8 +2605,10 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 LCPetOverlayView *st2 = weakSelf;
                 if (!st2 || st2->_iconGen != gen) return;
                 if (![st2 iconPlayGuardOK]) { [st2 finishIconPlay:gen]; return; }
-                NSInteger nc = sc2 < 3 ? sc2 + 1 : sc2 - 1; // 相邻图标顶，不跳进图标
-                [st2 hopToPoint:[st2 standingCenterCol:nc row:sr2] gen:gen
+                // 醒来跳到另一个图标顶（关空地时只认有图标的槽位）
+                CGPoint wake = [st2 nearestStandingCenterToPoint:
+                    CGPointMake(st2.center.x + (sc2 < 3 ? 90 : -90), st2.center.y)];
+                [st2 hopToPoint:wake gen:gen
                            done:^{ [st2 finishIconPlay:gen]; }];
             });
         }];
@@ -2438,7 +2655,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                             gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
             });
         }];
-    } else if (roll < 78) { // Dock守卫：站在 Dock 顶边，点它开面板
+    } else if (roll < 78 && LCPetManager.shared.allowEmptyAreas) { // Dock守卫
         NSInteger dc = arc4random_uniform(4);
         CGPoint dockSeat = [self tailSeatCenterForStanding:[self dockStandingCenterCol:dc]];
         [self hopToPoint:dockSeat gen:gen done:^{
@@ -2453,7 +2670,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
                 if (st3 && st3->_iconGen == gen) st3->_dockGuard = NO;
             });
         }];
-    } else if (roll < 89) { // 搜索胶囊：趴胶囊顶睡觉，点它跳上图标顶
+    } else if (roll < 89 && LCPetManager.shared.allowEmptyAreas) { // 搜索胶囊
         [self hopToPoint:[self pillStandingCenter] gen:gen done:^{
             LCPetOverlayView *st = weakSelf;
             if (!st || st->_iconGen != gen) return;
@@ -2576,13 +2793,24 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [self interruptCurrentActionPreservingSurface:NO];
     LCPetState st = LCPetManager.shared.state;
     uint32_t roll = arc4random_uniform(100);
-    if (roll < 62) {
+    BOOL allowEmpty = LCPetManager.shared.allowEmptyAreas;
+    NSInteger ec = 0, er = 1;
+    if (!allowEmpty) {
+        // 关闭空地：entry 只落有图标的槽位顶（解析失败降级随机槽位顶）
+        if (![self randomSlotFrom:[self layoutSlotInfo][@"occupied"] col:&ec row:&er]) {
+            ec = arc4random_uniform(4); er = 1 + arc4random_uniform(5);
+        }
+        self.center = [self standingCenterCol:ec row:er];
+    } else if (roll < 42) {
         NSInteger c = arc4random_uniform(4), r = 1 + arc4random_uniform(5);
         self.center = [self standingCenterCol:c row:r];
-    } else if (roll < 80) {
+    } else if (roll < 68 &&
+               [self randomSlotFrom:[self layoutSlotInfo][@"empty"] col:&ec row:&er]) {
+        self.center = [self emptyStandingCenterCol:ec row:er]; // 桌面空地
+    } else if (roll < 84) {
         self.center = [self dockStandingCenterCol:arc4random_uniform(4)];
         _dockGuard = YES;
-    } else if (roll < 92) {
+    } else if (roll < 94) {
         self.center = [self pillStandingCenter];
     } else {
         self.center = [self standingCenterCol:arc4random_uniform(4) row:5];
@@ -3431,6 +3659,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     UIButton *_sleepButton;
     UISwitch *_notifSwitch;
     UISwitch *_desktopSwitch;
+    UISwitch *_emptySwitch;
     NSArray<UIButton *> *_skinButtons;
     UISlider *_sizeSlider;
     UILabel *_sizeValueLabel;
@@ -3541,6 +3770,18 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     deskHint.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1];
     deskHint.text = @"开启后宠物只待在 LiveContainer 桌面，打开 App 时不再跟进去，桌面和 App 里只会有一只。";
     y += 48;
+    UILabel *emptyTitle = [self labelAt:CGRectMake(x, y, cw - 60, 28) size:16 bold:YES in:scroll];
+    emptyTitle.text = @"允许去没有图标的地方";
+    _emptySwitch = [[UISwitch alloc] initWithFrame:CGRectMake(x + cw - 52, y, 52, 32)];
+    [_emptySwitch addTarget:self action:@selector(onEmptySwitch:)
+           forControlEvents:UIControlEventValueChanged];
+    [scroll addSubview:_emptySwitch];
+    y += 34;
+    UILabel *emptyHint = [self labelAt:CGRectMake(x, y, cw, 40) size:13 bold:NO in:scroll];
+    emptyHint.numberOfLines = 2;
+    emptyHint.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1];
+    emptyHint.text = @"开启后宠物可以在桌面空地活动；关闭后只在图标上面活动，从一个图标跳到另一个图标。";
+    y += 48;
     UIButton *test = [self actionButton:@"发送测试通知（3 秒后）"
         frame:CGRectMake(x, y, cw, 44) in:scroll];
     [test addTarget:self action:@selector(onTestNotif) forControlEvents:UIControlEventTouchUpInside];
@@ -3612,6 +3853,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     [_sleepButton setTitle:s.sleeping ? @"☀️ 唤醒" : @"🌙 睡觉" forState:UIControlStateNormal];
     _notifSwitch.on = m.notificationsEnabled;
     _desktopSwitch.on = m.desktopOnly;
+    _emptySwitch.on = m.allowEmptyAreas;
     _sizeSlider.value = (float)m.petScale;
     _sizeValueLabel.text = [NSString stringWithFormat:@"%.0f%%", m.petScale * 100];
     for (UIButton *cell in _skinButtons) {
@@ -3692,6 +3934,14 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         extra[@"desktopOnly"] = @(sw.on);
     }];
     [self toast:sw.on ? @"已开启：宠物只在桌面显示" : @"已关闭：宠物会跟进 App"];
+}
+- (void)onEmptySwitch:(UISwitch *)sw {
+    LCPetManager *m = LCPetManager.shared;
+    m.allowEmptyAreas = sw.on;
+    [m updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
+        extra[@"allowEmptyAreas"] = @(sw.on);
+    }];
+    [self toast:sw.on ? @"已开启：可以在桌面空地活动" : @"已关闭：只在图标上面活动"];
 }
 - (void)onNotifSwitch:(UISwitch *)sw {
     LCPetManager *m = LCPetManager.shared;
@@ -3836,6 +4086,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         _petName = @"小团子";
         _notificationsEnabled = YES;
         _desktopOnly = YES; // 默认仅桌面显示，App 内不重复出现
+        _allowEmptyAreas = YES; // 默认允许去没有图标的地方
         _petScale = 1.0;
         _skin = LCPetSkinShiba;
         _isGuest = LCPetIsGuestProcess();
@@ -3849,6 +4100,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:LCPetSavePath()];
     if (![dict isKindOfClass:NSDictionary.class]) return;
     if (dict[@"desktopOnly"]) _desktopOnly = [dict[@"desktopOnly"] boolValue];
+    if (dict[@"allowEmptyAreas"]) _allowEmptyAreas = [dict[@"allowEmptyAreas"] boolValue];
     if (dict[@"petScale"]) _petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
     if (dict[@"stage"]) { // 存档确实有阶段才采用；新档保持默认蛋
         LCPetState st;
@@ -3892,6 +4144,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     }
     if (block) block(&s, dict);
     if (!dict[@"desktopOnly"]) dict[@"desktopOnly"] = @(_desktopOnly); // 键不能丢/被写没
+    if (!dict[@"allowEmptyAreas"]) dict[@"allowEmptyAreas"] = @(_allowEmptyAreas);
     LCPetStateToDict(&s, dict);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
@@ -3902,6 +4155,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         self.notificationsEnabled = [dict[@"notificationsEnabled"] boolValue];
     if (dict[@"desktopOnly"])
         self.desktopOnly = [dict[@"desktopOnly"] boolValue];
+    if (dict[@"allowEmptyAreas"])
+        self.allowEmptyAreas = [dict[@"allowEmptyAreas"] boolValue];
     _skin = LCPetSkinShiba; // 只保留柴犬形象；用 ivar 避免触发 setSkin 递归
     if (dict[@"petScale"]) self.petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
     _saveLoaded = YES;
