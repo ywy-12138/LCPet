@@ -10,29 +10,29 @@ LCPet.m:330:57: warning: 'windows' is deprecated: first deprecated in iOS 15.0 -
 /Applications/Xcode_16.4.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:109:62: note: 'windows' has been explicitly marked deprecated here
   109 | @property(nonatomic,readonly) NSArray<__kindof UIWindow *>  *windows API_DEPRECATED("Use UIWindowScene.windows on a relevant window scene instead", ios(2.0, 15.0), visionos(1.0, 1.0)) API_UNAVAILABLE(watchos);
       |                                                              ^
-LCPet.m:817:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
-  817 |                        dispatch_get_main_queue(), loop);
+LCPet.m:819:51: warning: capturing 'loop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+  819 |                        dispatch_get_main_queue(), loop);
       |                                                   ^~~~
-LCPet.m:810:5: note: block will be retained by the captured object
-  810 |     loop = ^{
+LCPet.m:812:5: note: block will be retained by the captured object
+  812 |     loop = ^{
       |     ^~~~
-LCPet.m:1836:30: warning: capturing 'runStep' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 1836 |             if (dist < 24) { runStep(); return; }
-      |                              ^~~~~~~
-LCPet.m:1826:9: note: block will be retained by the captured object
- 1826 |         runStep = ^{
+LCPet.m:1846:55: warning: capturing 'runStep' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 1846 |                 [st hopToPoint:jumpTo gen:gen done:^{ runStep(); }];
+      |                                                       ^~~~~~~
+LCPet.m:1833:9: note: block will be retained by the captured object
+ 1833 |         runStep = ^{
       |         ^~~~~~~
-LCPet.m:3208:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 3208 |                        dispatch_get_main_queue(), claimLoop);
+LCPet.m:3228:51: warning: capturing 'claimLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 3228 |                        dispatch_get_main_queue(), claimLoop);
       |                                                   ^~~~~~~~~
-LCPet.m:3205:5: note: block will be retained by the captured object
- 3205 |     claimLoop = ^{
+LCPet.m:3225:5: note: block will be retained by the captured object
+ 3225 |     claimLoop = ^{
       |     ^~~~~~~~~
-LCPet.m:3217:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
- 3217 |                        dispatch_get_main_queue(), tickLoop);
+LCPet.m:3237:51: warning: capturing 'tickLoop' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+ 3237 |                        dispatch_get_main_queue(), tickLoop);
       |                                                   ^~~~~~~~
-LCPet.m:3214:5: note: block will be retained by the captured object
- 3214 |     tickLoop = ^{
+LCPet.m:3234:5: note: block will be retained by the captured object
+ 3234 |     tickLoop = ^{
       |     ^~~~~~~~
 6 warnings generated.
 LCPet.dylib: Mach-O 64-bit dynamically linked shared library arm64
