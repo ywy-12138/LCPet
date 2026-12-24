@@ -843,7 +843,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     else if ([_posture isEqualToString:@"lie"]) // 趴睡/生病醒来先伸懒腰再站起坐好
         segs = @[@[@"sleep", @0, @0.22, @7, @YES], @[@"stand", @0, @0.55, @10, @NO]];
     else if ([_posture isEqualToString:@"stand"]) // 站到坐：stand 段倒放
-        segs = @[@[@"stand", @1, @0.35, @12, @NO]];
+        segs = @[@[@"stand", @0.85, @0.35, @12, @NO]]; // 0.85后食盆入镜，绝不播
     else if ([_posture isEqualToString:@"climb"] ||
              [_posture isEqualToString:@"back"] ||
              [_posture isEqualToString:@"peek"])
@@ -863,6 +863,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }];
 }
 - (BOOL)playWalkFacingLeft:(BOOL)left {
+    _fadeView.hidden = YES; _fadeView.alpha = 0; // 奔跑前清淡化层，吃食帧/食盆不残留跟跑
     // 朝左水平翻转帧图层（不碰 petView.transform，拖动/呼吸互不打架）
     CGAffineTransform flip = left ? CGAffineTransformMakeScale(-1, 1)
                                   : CGAffineTransformIdentity;
@@ -883,7 +884,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if ([self playAnim:@"walk" from:0 to:1 fps:12 loop:YES pingPong:NO then:nil])
         return YES;
     // 素材未到：stand 帧往返 + overlay 位移，看起来像小步挪过去
-    return [self playAnim:@"stand" from:0 to:1 fps:10 loop:YES pingPong:YES then:nil];
+    return [self playAnim:@"stand" from:0 to:0.85 fps:10 loop:YES pingPong:YES then:nil];
 }
 - (BOOL)playIconSleep {
     _poseUntil = NSDate.date.timeIntervalSince1970 + 120;
@@ -948,12 +949,12 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
     static NSString *lastEntryPose;
     NSArray *poses = @[@"play", @"wave", @"stand", @"look", @"scratch",
-                       @"peek", @"jump", @"tail"];
-    int weights[8] = {3, 2, 2, 2, 2, 1, 1, 3}; // 坐边垂尾巴是招牌姿势
+                       @"peek", @"jump", @"tail", @"frisbeehold"];
+    int weights[9] = {3, 2, 2, 2, 2, 1, 1, 3, 2}; // 坐边垂尾巴是招牌姿势
     int total = 0;
-    for (int i = 0; i < 8; i++) if (![poses[i] isEqualToString:lastEntryPose]) total += weights[i];
+    for (int i = 0; i < 9; i++) if (![poses[i] isEqualToString:lastEntryPose]) total += weights[i];
     int roll = (int)arc4random_uniform((uint32_t)total), pick = 7;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         if ([poses[i] isEqualToString:lastEntryPose]) continue;
         if (roll < weights[i]) { pick = i; break; }
         roll -= weights[i];
@@ -971,11 +972,13 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     else if ([pose isEqualToString:@"jump"])
         ok = [self playAnim:@"wave" from:0.625 to:1 fps:12 loop:NO pingPong:NO then:nil];
     else if ([pose isEqualToString:@"stand"]) // 站立张望持续
-        ok = [self entryLoop:@"stand" from:0.4 to:1 fps:6 seconds:6];
+        ok = [self entryLoop:@"stand" from:0.4 to:0.85 fps:6 seconds:6];
     else if ([pose isEqualToString:@"look"])
         ok = [self entryLoop:@"idle" from:0.35 to:0.6 fps:6 seconds:6];
     else if ([pose isEqualToString:@"tail"]) // 坐图标边尾巴垂下摆
         ok = [self playTailSitSeconds:7];
+    else if ([pose isEqualToString:@"frisbeehold"]) // 叼飞盘坐着摇尾巴
+        ok = [self entryLoop:@"frisbeehold" from:0 to:1 fps:10 seconds:6];
     if (!ok) { [self endWalkAndSit]; return @"sit"; }
     lastEntryPose = pose;
     return pose;
@@ -1170,14 +1173,14 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     // 加权随机：心情好多挥爪/跳，心情一般多张望/哈欠；同一动作不连着来两次
     BOOL night = LCPetIsNight();
     if (night && arc4random_uniform(2)) return; // 夜里少演，偶尔才动一下
-    NSArray *acts = @[@"stand", @"wave", @"bark", @"jump", @"look", @"yawn", @"play"];
+    NSArray *acts = @[@"stand", @"wave", @"bark", @"jump", @"look", @"yawn", @"play", @"frisbeehold"];
     // play=挠痒/喷嚏/翻肚皮（anim_play_*，素材未到自动跳过）；夜里哈欠权重翻倍
-    int weights[7] = {3, happy ? 4 : 2, happy ? 3 : 2, happy ? 4 : 1,
-                      happy ? 2 : 4, (happy ? 1 : 3) * (night ? 3 : 1), 3};
+    int weights[8] = {3, happy ? 4 : 2, happy ? 3 : 2, happy ? 4 : 1,
+                      happy ? 2 : 4, (happy ? 1 : 3) * (night ? 3 : 1), 3, happy ? 4 : 2};
     int total = 0;
-    for (int i = 0; i < 7; i++) if (![acts[i] isEqualToString:_lastIdleAct]) total += weights[i];
+    for (int i = 0; i < 8; i++) if (![acts[i] isEqualToString:_lastIdleAct]) total += weights[i];
     int roll = (int)arc4random_uniform((uint32_t)total), pick = 0;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
         if ([acts[i] isEqualToString:_lastIdleAct]) continue;
         if (roll < weights[i]) { pick = i; break; }
         roll -= weights[i];
@@ -1187,7 +1190,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     NSString *line = nil;
     int lineChance = 15; // 台词低频，别吵
     if ([act isEqualToString:@"stand"]) {
-        ok = [self playAnim:@"stand" from:0 to:1 fps:12 loop:NO pingPong:NO then:nil];
+        ok = [self playAnim:@"stand" from:0 to:0.85 fps:12 loop:NO pingPong:NO then:nil];
         line = @"活动活动~";
     } else if ([act isEqualToString:@"wave"]) {
         // wave 段 64 帧：前段挥爪（与摸摸截短段一致）
@@ -1205,6 +1208,11 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         // idle 中段慢速往返，像转头张望
         ok = [self playAnim:@"idle" from:0.35 to:0.6 fps:6 loop:NO pingPong:YES then:nil];
         line = @"嗯？那边有什么？";
+    } else if ([act isEqualToString:@"frisbeehold"]) {
+        // 想玩：叼着飞盘坐着摇尾巴期待（anim_frisbeehold_*，缺失跳过）
+        ok = [self entryLoop:@"frisbeehold" from:0 to:1 fps:10 seconds:6];
+        line = @"陪我玩飞盘嘛~"; lineChance = 45;
+        if (!ok) { _lastIdleAct = act; return; }
     } else if ([act isEqualToString:@"play"]) {
         ok = [self playAnim:@"play" from:0 to:1 fps:12 loop:NO pingPong:NO then:nil];
         line = @"嘿嘿，自己玩会儿~"; lineChance = 20;
@@ -1927,6 +1935,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     BOOL _hostInteracting; __weak UIWindow *_monitoredWin;
     UIGestureRecognizer *_tapGR, *_dblGR, *_longPressGR, *_panGR, *_hostLPGR;
     BOOL _longPressActive; NSTimeInterval _lastLongPressAt;
+    NSTimer *_lpTimer; CGPoint _lpStart; BOOL _lpFired; // 长按定时器兜底（不单靠recognizer）
     CGFloat _panMoved; BOOL _hostDodged;
     void (^_runStep)(void); // 长跑步进块强引用，finish/interrupt 时释放
 }
@@ -3373,8 +3382,27 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 // 触摸落下先冻结跑动（保留驻留标记供点按判定），宠物不再从手指下跑掉，
 // 长按位置才稳定；菜单/拖动/点按的最终判定仍由各 recognizer 决定。
+- (void)fireLongPressMenu {
+    if (_lpFired || _dragging) return;
+    _lpFired = YES; _longPressActive = YES;
+    _lastLongPressAt = NSDate.date.timeIntervalSince1970;
+    _panGR.enabled = NO;
+    [self stopWalk];
+    if (LCPetManager.shared.desktopOnlyHidesPet) return;
+    if (self.docked) [self undock];
+    LCPetLog(@"longpress-menu-fire");
+    [self showRadialMenu];
+}
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
+    _panGR.enabled = YES; _longPressGR.enabled = YES; // 防上一轮禁用残留卡死长按
+    _lpFired = NO;
+    id t0 = [(id)touches performSelector:@selector(anyObject)];
+    _lpStart = t0 ? [t0 locationInView:self.superview] : self.center;
+    [_lpTimer invalidate];
+    __weak LCPetOverlayView *weakLP = self;
+    _lpTimer = [NSTimer scheduledTimerWithTimeInterval:0.45 repeats:NO
+        block:^(NSTimer *tm) { [weakLP fireLongPressMenu]; }];
     if (_walking || _surfing || _folderOpen)
         [self interruptCurrentActionPreservingSurface:YES];
     else if (self.layer.animationKeys.count > 0) {
@@ -3386,12 +3414,24 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         [self cleanupVisualState];
     } else [self reconcileVisualState];
 }
+- (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event {
+    id t0 = [(id)touches performSelector:@selector(anyObject)];
+    if (t0 && !_lpFired) {
+        CGPoint q = [t0 locationInView:self.superview];
+        if (hypot(q.x - _lpStart.x, q.y - _lpStart.y) > 24) {
+            [_lpTimer invalidate]; _lpTimer = nil; // 移动超限=拖动/抚摸，长按取消
+        }
+    }
+}
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesEnded:touches withEvent:event];
+    [_lpTimer invalidate]; _lpTimer = nil;
+    _longPressActive = NO;
     _panGR.enabled = YES; _longPressGR.enabled = YES; // 兜底恢复被禁用的一方
 }
 - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
     [super touchesCancelled:touches withEvent:event];
+    [_lpTimer invalidate]; _lpTimer = nil;
     _panGR.enabled = YES; _longPressGR.enabled = YES;
     _longPressActive = NO;
     if (!_dragging) [self cleanupVisualState];
@@ -3429,17 +3469,9 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (void)onLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) {
-        _longPressActive = YES;
-        _lastLongPressAt = NSDate.date.timeIntervalSince1970;
-        _panGR.enabled = NO; // 本次触摸 pan 出局，松手/取消时恢复
+        [_lpTimer invalidate]; _lpTimer = nil;
         _dragging = NO;
-        [self stopWalk]; // 跑动中长按：先停跑全清，再弹菜单（位置已冻结）
-        if (LCPetManager.shared.desktopOnlyHidesPet) return;
-        if (self.radialView && !self.radialView.hidden) {
-            [self hideRadialMenu]; return;
-        }
-        if (self.docked) [self undock];
-        [self showRadialMenu];
+        [self fireLongPressMenu]; // 与定时器兜底共用，去重
     } else if (g.state == UIGestureRecognizerStateEnded ||
                g.state == UIGestureRecognizerStateCancelled ||
                g.state == UIGestureRecognizerStateFailed) {
@@ -3460,6 +3492,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         initWithTarget:self action:@selector(onRadialBackdropTap:)];
     [backdrop addGestureRecognizer:tap];
     [host addSubview:backdrop];
+    [host bringSubviewToFront:backdrop]; // 菜单图标不被ensure的overlay置顶盖住
     self.radialView = backdrop;
     CGPoint c = CGPointMake(self.frame.origin.x + self.petView.center.x,
                             self.frame.origin.y + self.petView.center.y);
@@ -3559,6 +3592,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         if (!_dragging) {
             // 0.42s 内移动>=20pt 判定拖动：长按本次出局，菜单不误弹
             _longPressGR.enabled = NO;
+            [_lpTimer invalidate]; _lpTimer = nil;
             [self hideRadialMenu];
             [self stopWalk];
             _dragging = YES;
@@ -4338,6 +4372,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         LCPetLog(hostWin ? @"overlay-attached-host" : @"overlay-attached-own-window");
     }
     [host bringSubviewToFront:self.overlay];
+    if (self.overlay.radialView && !self.overlay.radialView.hidden)
+        [host bringSubviewToFront:self.overlay.radialView];
     // 位置只在互动/摆放/拖动时变：ensure 不周期写 frame（旧 clamp 与顶部槽位打架上下跳）
     CGRect f = self.overlay.frame;
     if (!self.overlay.walking && !self.overlay.dragging &&
