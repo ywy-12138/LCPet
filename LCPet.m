@@ -405,58 +405,111 @@ static UIWindow *LCPetHomeWindowCached(void) {
     return LCPetCachedHomeWin;
 }
 
-// 多任务小窗：personal 的小窗不是独立 UIWindow，而是宿主窗口内
-// DecoratedAppSceneViewController / VirtualWindowsHostView / LCWindowView
-// 承载的视图；旧版只扫 UIWindow 尺寸永远找不到。且主页链含 Multitask
-// 时被否决、desktopOnly 把宠物隐藏，pollScene 根本不跑=坐窗口边从未触发。
+// 多任务小窗：personal 的小窗不是独立 UIWindow。真机截图根因：
+// DecoratedAppSceneViewController 的 view 是 UIStackView（类名不含
+// DecoratedAppScene），旧版按视图类名匹配永远匹配不到小窗，实际匹配到
+// 的是全屏容器 VirtualWindowsHostView（init frame=keyWindow.bounds，
+// 被桌面缩放后尺寸过关），于是坐边目标=容器顶部=状态栏，宠物跑最上面。
+// 正确识别（同 personal 自己 frontmostWindowVC 的做法）：视图的
+// _viewDelegate 是 DecoratedAppSceneViewController，并读其 isMaximized；
+// VirtualWindowsHostView 是容器绝不选；LCWindowView 仅作其他版本兜底。
+// 多窗并存选最前（z 序最后），不选最大（最大常是后台最大化窗）。
 static __weak UIView *LCPetCachedMultiView;
 static NSTimeInterval LCPetMultiScanAt;
-static void LCPetScanMulti(UIView *v, int depth, int *budget, UIView **best) {
+static id LCPetViewDelegateOf(UIView *v) {
+    SEL sel = NSSelectorFromString(@"_viewDelegate");
+    if (![v respondsToSelector:sel]) return nil;
+    @try { return [v performSelector:sel]; } @catch (NSException *e) { return nil; }
+}
+static BOOL LCPetMultiIsMaximized(UIView *v) {
+    id vc = LCPetViewDelegateOf(v);
+    if (vc && [vc respondsToSelector:@selector(isMaximized)]) {
+        @try { return [[vc valueForKey:@"isMaximized"] boolValue]; }
+        @catch (NSException *e) {}
+    }
+    return NO;
+}
+// 窗口坐标系 frame（toView:nil）；坐边时再 convertRect:fromView:nil
+// 到 overlay superview，跨窗口（宠物独立窗）坐标才不会错位。
+static CGRect LCPetMultiFrameInWindow(UIView *v) {
+    return [v convertRect:v.bounds toView:nil];
+}
+static BOOL LCPetMultiFrameIsWindowed(CGRect f) {
+    CGSize sc = UIScreen.mainScreen.bounds.size;
+    if (f.size.width < 150 || f.size.height < 150) return NO;
+    if (!CGRectIntersectsRect(f, UIScreen.mainScreen.bounds)) return NO;
+    // 最大化/接近全屏不坐边：宽高都接近屏幕，或面积占屏 >86%
+    if (f.size.width >= sc.width * 0.97 && f.size.height >= sc.height * 0.78)
+        return NO;
+    if (f.size.width * f.size.height > sc.width * sc.height * 0.86) return NO;
+    return YES;
+}
+static BOOL LCPetMultiViewValid(UIView *v) {
+    if (!v || !v.window || v.hidden || v.alpha < 0.05) return NO;
+    if (LCPetMultiIsMaximized(v)) return NO; // 最大化：回桌面/隐藏，不去顶部
+    return LCPetMultiFrameIsWindowed(LCPetMultiFrameInWindow(v));
+}
+static void LCPetScanMulti(UIView *v, int depth, int *budget,
+                           UIView **best, int *bestPrio) {
     if (!v || depth > 8 || *budget <= 0 || v.hidden || v.alpha < 0.05) return;
     (*budget)--;
     NSString *cn = NSStringFromClass(v.class);
-    if ([cn containsString:@"DecoratedAppScene"] ||
-        [cn containsString:@"VirtualWindowsHost"] ||
-        [cn containsString:@"LCWindowView"]) {
-        CGRect f = [v convertRect:v.bounds toView:nil];
-        CGSize sc = UIScreen.mainScreen.bounds.size;
-        if (f.size.width > 150 && f.size.height > 150 &&
-            (f.size.width < sc.width * 0.98 || f.size.height < sc.height * 0.92) &&
-            (!*best || f.size.width * f.size.height >
-             (*best).bounds.size.width * (*best).bounds.size.height))
-            *best = v;
+    int prio = 0;
+    if ([v isKindOfClass:UIStackView.class]) {
+        id vc = LCPetViewDelegateOf(v);
+        if (vc && [NSStringFromClass([vc class])
+                       containsString:@"DecoratedAppSceneViewController"])
+            prio = 2; // 真小窗
+    }
+    if (!prio && [cn containsString:@"LCWindowView"]) prio = 1; // 兜底
+    if (prio && LCPetMultiViewValid(v)) {
+        // 同优先级后到者胜=subviews 顺序即 z 序，最前窗口覆盖后台窗
+        if (prio >= *bestPrio) { *best = v; *bestPrio = prio; }
+        return; // 小窗内部是 guest 场景，不再深挖（省预算、防误选内层）
     }
     for (UIView *sub in v.subviews) {
         if (*budget <= 0) break;
-        LCPetScanMulti(sub, depth + 1, budget, best);
+        LCPetScanMulti(sub, depth + 1, budget, best, bestPrio);
     }
 }
 static UIView *LCPetMultitaskView(void) {
-    // 缓存视图：命中时只读 frame（近零开销）；未命中 1s 才重扫（限 400 节点）
-    UIView *cached = LCPetCachedMultiView;
-    if (cached && cached.window && !cached.hidden && cached.alpha > 0.05) return cached;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if (now - LCPetMultiScanAt < 1.0) return nil;
+    UIView *cached = LCPetCachedMultiView;
+    BOOL invalidated = NO;
+    if (cached) {
+        // 缓存每调用都复验（最大化/关窗/尺寸变化立刻失效，不粘住旧窗）；
+        // 仍有效且距上次扫描 <2s 直接用（拖动跟随只读 frame，近零开销），
+        // 超过则重扫以跟上新开/置前的小窗。
+        if (LCPetMultiViewValid(cached) && now - LCPetMultiScanAt < 2.0)
+            return cached;
+        if (!LCPetMultiViewValid(cached)) {
+            LCPetCachedMultiView = nil; invalidated = YES;
+        }
+    }
+    // 刚失效（最大化/关窗）立即重扫找其他小窗，不等节流误掉落
+    if (!invalidated && now - LCPetMultiScanAt < 0.5 &&
+        !LCPetCachedMultiView) return nil;
     LCPetMultiScanAt = now;
-    UIView *best = nil;
+    UIView *best = nil; int bestPrio = 0;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
             if (w.windowLevel != UIWindowLevelNormal || w.hidden) continue;
             if ([NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) continue;
-            int budget = 400;
-            LCPetScanMulti(w, 0, &budget, &best);
+            int budget = 800;
+            LCPetScanMulti(w, 0, &budget, &best, &bestPrio);
         }
     }
+    BOOL changed = best != LCPetCachedMultiView;
     LCPetCachedMultiView = best;
-    static BOOL wasFound;
-    if ((best != nil) != wasFound) {
-        wasFound = best != nil;
-        CGRect bf = [best convertRect:best.bounds toView:nil];
-        LCPetLog(best ? [NSString stringWithFormat:@"multitask found class=%@ frame=%.0f,%.0f %.0fx%.0f",
-                         NSStringFromClass(best.class),
-                         bf.origin.x, bf.origin.y, bf.size.width, bf.size.height]
-                      : @"multitask lost");
+    if (changed) {
+        if (best) {
+            CGRect bf = LCPetMultiFrameInWindow(best);
+            LCPetLog([NSString stringWithFormat:
+                @"multitask found class=%@ frame=%.0f,%.0f %.0fx%.0f",
+                NSStringFromClass(best.class),
+                bf.origin.x, bf.origin.y, bf.size.width, bf.size.height]);
+        } else LCPetLog(@"multitask lost");
     }
     return best;
 }
@@ -825,6 +878,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (BOOL)playTailSitSeconds:(double)sec {
     // 坐图标顶/窗口边：尾巴垂在边缘外左右摆。sec<=0=驻留循环（小窗坐边）
     if (sec > 0) return [self entryLoop:@"tail" from:0 to:1 fps:10 seconds:sec];
+    if ([_currentAnim isEqualToString:@"tail"] && _animLooping) {
+        _poseUntil = NSDate.date.timeIntervalSince1970 + 120; // 已在垂尾巴，不重启帧
+        return YES;
+    }
     if ([self playAnim:@"tail" from:0 to:1 fps:10 loop:YES pingPong:YES then:nil]) {
         _poseUntil = NSDate.date.timeIntervalSince1970 + 120;
         return YES;
@@ -1722,7 +1779,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (BOOL)iconPlayGuardOK;
 - (BOOL)feetOnSurface;
 - (CGPoint)tailSeatCenterForStanding:(CGPoint)standing; // 坐面贴边，尾巴悬空垂在边缘外
-- (NSArray *)largeFolderTiles; // 当前页大文件夹 tile rect 列表（布局存档解析，失败空）
+- (NSArray *)largeFolderTiles;
+- (CGPoint)multiSeatTargetForFrame:(CGRect)mf; // 小窗上边缘坐位（superview 坐标）
+- (void)startMultiFollow; // 拖小窗实时跟随（30Hz 只读 frame）
+- (void)stopMultiFollow; // 当前页大文件夹 tile rect 列表（布局存档解析，失败空）
 @end
 
 @implementation LCPetOverlayView {
@@ -1738,7 +1798,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     BOOL _folderOpen; BOOL _editMode; NSTimeInterval _lastA11yScan;
     NSTimeInterval _lastScrollSearch; NSTimeInterval _walkWatchSince;
     BOOL _walkFirstDone;
-    UIWindow *_multiWin; BOOL _onMultiWin;
+    UIWindow *_multiWin; BOOL _onMultiWin; NSTimer *_multiFollowTimer;
     BOOL _dockGuard; BOOL _pillSleep; NSTimeInterval _lastWelcomeAt;
     BOOL _hostInteracting; __weak UIWindow *_monitoredWin;
     UIGestureRecognizer *_tapGR, *_dblGR, *_longPressGR, *_panGR, *_hostLPGR;
@@ -2221,7 +2281,8 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (BOOL)maybeWalk {
     NSString *why = nil;
-    if (_walking) why = @"walking";
+    if (_onMultiWin) why = @"on-multitask-window"; // 坐小窗边不漫步离开
+    else if (_walking) why = @"walking";
     else if (_dragging) why = @"dragging";
     else if (self.docked) why = @"docked";
     else if (_hostInteracting) why = @"host-interacting";
@@ -2500,6 +2561,10 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 - (BOOL)placeForEntry {
     // 像它一直在桌面生活：进来时已在某处随机姿势，不播移动过程。
     // 落点只许图标顶/Dock 顶/胶囊顶；姿势与养成状态一致。
+    if (LCPetMultitaskView()) { // 小窗在：pollScene 坐边，不随机摆放抢位置
+        LCPetLog(@"entry-place skip multitask-window");
+        return NO;
+    }
     if (!self.superview || _dragging || _longPressActive ||
         LCPetManager.shared.panelOpen) {
         LCPetLog([NSString stringWithFormat:@"entry-place skip superview=%d dragging=%d docked=%d",
@@ -2563,6 +2628,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (void)stopSceneWatch {
     [_sceneTimer invalidate]; _sceneTimer = nil;
+    [self stopMultiFollow];
     if (_surfObserving && _pageScroll) {
         @try { [_pageScroll removeObserver:self forKeyPath:@"contentOffset"]; }
         @catch (NSException *e) {}
@@ -2688,7 +2754,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     CGFloat delta = off - _lastOffsetX;
     _lastOffsetX = off;
     if (_hostInteracting || _longPressActive || _dragging || self.docked ||
-        self.hidden || LCPetManager.shared.panelOpen) return; // 拖图标自动翻页不互动
+        _onMultiWin || self.hidden || LCPetManager.shared.panelOpen) return; // 拖图标自动翻页/坐小窗不互动
     if (!_pageScroll.isDragging && !_pageScroll.isDecelerating) return;
     if (fabs(delta) < 0.5 || fabs(delta) > 200) return;
     _surfing = YES;
@@ -2740,20 +2806,79 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         LCPetLog(@"surf-end snap");
     });
 }
+// 小窗上边缘坐位：x=窗宽 75% 处，坐面贴上边框，尾巴垂在窗正面外摆。
+// 不做顶部 clamp 把宠物压到状态栏：贴顶/最大化由 multiSitAble 判定回桌面。
+- (CGPoint)multiSeatTargetForFrame:(CGRect)mf {
+    CGPoint standing = CGPointMake(mf.origin.x + mf.size.width * 0.75,
+                                   mf.origin.y - [self petBottomOffset] + 8);
+    CGPoint target = [self tailSeatCenterForStanding:standing];
+    CGRect hostB = self.superview.bounds;
+    target.x = MAX(50, MIN(target.x, hostB.size.width - 50));
+    return target;
+}
+// 拖小窗实时跟随：30Hz 只读缓存视图 frame 直接贴边（轻量），
+// 旧版 1s 轮询+0.9s 动画跟随必然滞后脱边。状态失效交给 pollScene 掉落。
+- (void)startMultiFollow {
+    if (_multiFollowTimer) return;
+    _multiFollowTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
+        target:self selector:@selector(multiFollowTick) userInfo:nil repeats:YES];
+}
+- (void)stopMultiFollow {
+    [_multiFollowTimer invalidate]; _multiFollowTimer = nil;
+}
+- (void)multiFollowTick {
+    if (!_onMultiWin) { [self stopMultiFollow]; return; }
+    if (_walking || _dragging || self.docked || _hostInteracting ||
+        self.hidden || !self.superview || LCPetManager.shared.panelOpen) return;
+    UIView *multiView = LCPetMultitaskView(); // 缓存复验：最大化立刻失效
+    if (!multiView) { [self pollScene]; return; } // 关窗/最大化走掉落
+    CGRect mf = [self.superview convertRect:LCPetMultiFrameInWindow(multiView)
+                                   fromView:nil];
+    if (mf.origin.y < 92) { [self pollScene]; return; } // 拖到贴顶回桌面
+    CGPoint target = [self multiSeatTargetForFrame:mf];
+    if (hypot(target.x - self.center.x, target.y - self.center.y) > 0.5)
+        self.center = target;
+}
 - (void)pollScene {
     [self installHostTouchMonitor];
     if (_hostInteracting) return; // 用户拖图标/编辑中：暂停一切扫描轮询，绝不抢主线程
     if (_longPressActive || (self.radialView && !self.radialView.hidden)) return;
     UIView *multiView = LCPetMultitaskView();
     if (!self.superview || self.docked || _dragging ||
-        LCPetManager.shared.panelOpen) return;
+        LCPetManager.shared.panelOpen) { [self stopMultiFollow]; return; }
+    // 小窗 frame：先转窗口坐标再转 overlay superview（宠物在独立高层窗，
+    // 直接 convertRect:toView: 跨窗口不可靠，是坐边错位的隐患之一）
+    CGRect multiFrame = CGRectNull;
+    BOOL multiSitAble = NO;
+    if (multiView) {
+        multiFrame = [self.superview convertRect:LCPetMultiFrameInWindow(multiView)
+                                        fromView:nil];
+        // 上边缘太靠状态栏（最大化/贴顶）不坐：坐上去头进状态栏=截图的丑样
+        multiSitAble = multiFrame.origin.y >= 92;
+    }
+    if (_onMultiWin && (!multiView || !multiSitAble) && !_walking) {
+        // 关窗/最大化/贴顶：掉回最近图标顶（隐藏时也清状态，回桌面不粘顶部）
+        [self stopMultiFollow];
+        _multiWin = nil;
+        LCPetLog([NSString stringWithFormat:
+            @"multitask drop reason=%@ frame=%.0f,%.0f %.0fx%.0f",
+            multiView ? @"top" : @"closed-or-maximized",
+            multiFrame.origin.x, multiFrame.origin.y,
+            multiFrame.size.width, multiFrame.size.height]);
+        CGPoint down = [self nearestStandingCenterToPoint:self.center];
+        NSUInteger gen = [self beginIconAction];
+        __weak LCPetOverlayView *weakSelf = self;
+        [self hopToPoint:down gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
+        if (!self.hidden) [self showBubble:@"哎哟！" seconds:1.5];
+        return;
+    }
     if ((self.hidden || LCPetManager.shared.desktopOnlyHidesPet) && !multiView) return;
-    if (multiView && self.hidden) self.hidden = NO; // 小窗出现即露面坐边
+    if (multiView && multiSitAble && self.hidden) self.hidden = NO; // 小窗出现即露面坐边
     UIWindow *home = LCPetHomeWindowCached();
-    if (!home) return;
+    if (!home && !multiView) return;
     // 翻页冲浪：分页 offset 变化时宠物跟随位移+倾斜。找不到分页 scroll 时
     // 负缓存 10s（旧版每 0.12s 全树递归找=主线程饱和、设置页滑不动）。
-    if (!_pageScroll || !_pageScroll.window) {
+    if (home && (!_pageScroll || !_pageScroll.window)) {
         NSTimeInterval nowS = NSDate.date.timeIntervalSince1970;
         if (nowS - _lastScrollSearch >= 10) {
             _lastScrollSearch = nowS;
@@ -2773,42 +2898,34 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
             _surfObserving = YES;
         } @catch (NSException *e) {}
     }
-    // 多任务小窗：坐上边框、跟随移动缩放、关窗掉落（视图检测见 LCPetMultitaskView）
-    if (multiView && !_walking) {
-        CGRect mf = [multiView convertRect:multiView.bounds toView:self.superview];
-        CGPoint target = CGPointMake(mf.origin.x + mf.size.width * 0.75,
-            mf.origin.y - [self petBottomOffset] + 8); // 坐面贴小窗上边框
-        target = [self tailSeatCenterForStanding:target]; // 尾巴挂在窗口外下垂摆
-        CGRect hostB = self.superview.bounds;
-        target.x = MAX(50, MIN(target.x, hostB.size.width - 50));
-        target.y = MAX(2 - [self petTopOffset], target.y); // 头不许出屏
+    // 多任务小窗：坐上边缘尾巴垂下，拖动实时跟随，关窗/最大化掉落（上方）
+    if (multiView && multiSitAble && !_onMultiWin && _walking)
+        [self stopWalk]; // 小窗出现优先坐边，不等长跑演完
+    if (multiView && multiSitAble && !_walking) {
+        CGPoint target = [self multiSeatTargetForFrame:multiFrame];
         if (!_onMultiWin) { _multiWin = multiView.window;
             NSUInteger gen = [self beginIconAction];
             __weak LCPetOverlayView *weakSelf = self;
-            LCPetLog([NSString stringWithFormat:@"multitask sit target=%.0f,%.0f", target.x, target.y]);
+            LCPetLog([NSString stringWithFormat:
+                @"multitask sit frame=%.0f,%.0f %.0fx%.0f target=%.0f,%.0f",
+                multiFrame.origin.x, multiFrame.origin.y,
+                multiFrame.size.width, multiFrame.size.height,
+                target.x, target.y]);
             [self hopToPoint:target gen:gen done:^{
                 LCPetOverlayView *st = weakSelf; if (!st) return;
                 [st finishIconPlay:gen keepDockGuard:NO keepMulti:YES keepFolder:NO];
                 [st.petView playTailSitSeconds:0]; // 坐窗口边尾巴垂下摆（驻留）
+                [st startMultiFollow];
             }];
             [self showBubble:@"坐这看风景~" seconds:1.8];
-        } else if (hypot(target.x - self.center.x, target.y - self.center.y) > 4) {
-            [self.petView playTailSitSeconds:0]; // 跟随期间保持垂尾巴姿势
-            // 1s 轮询+线性动画平滑跟随，不必高频扫描
-            [UIView animateWithDuration:0.9 delay:0
-                options:UIViewAnimationOptionCurveLinear |
-                        UIViewAnimationOptionBeginFromCurrentState
-                animations:^{ self.center = target; } completion:nil];
+        } else {
+            [self.petView playTailSitSeconds:0]; // 驻留垂尾巴（不重启帧）
+            if (hypot(target.x - self.center.x, target.y - self.center.y) > 4)
+                self.center = target; // 跟随定时器同理直接贴边，不做滞后动画
+            [self startMultiFollow];
         }
-    } else if (_onMultiWin && !multiView && !_walking) {
-        _multiWin = nil;
-        LCPetLog(@"multitask closed drop");
-        // 窗口关了掉到最近图标顶（旧版直落 110pt 常落进图标内部）
-        CGPoint down = [self nearestStandingCenterToPoint:self.center];
-        NSUInteger gen = [self beginIconAction];
-        __weak LCPetOverlayView *weakSelf = self;
-        [self hopToPoint:down gen:gen done:^{ [weakSelf finishIconPlay:gen]; }];
-        [self showBubble:@"哎哟！" seconds:1.5];
+    } else if (!multiView) {
+        [self stopMultiFollow];
     }
     // 文件夹/编辑模式无障碍扫描：默认关。LC 桌面不是 SpringBoard，
     // 「关闭文件夹/删除徽标」标签本就扫不到，旧版 0.6s 一扫纯烧主线程。
