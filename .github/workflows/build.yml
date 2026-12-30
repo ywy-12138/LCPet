@@ -1,4 +1,4 @@
-name: Build LCPet.dylib
+name: Build LCPet dylibs (UIAddOns + global)
 on:
   push:
     branches: [main]
@@ -24,7 +24,7 @@ jobs:
         if: always()
         run: |
           mkdir -p dist
-          if [ -f LCPet.dylib ]; then cp LCPet.dylib dist/LCPet.dylib; echo success > dist/build-status.txt; else echo failure > dist/build-status.txt; fi
+          if [ -f LCPet.dylib ] && [ -f LCPetGuest.dylib ]; then cp LCPet.dylib LCPetGuest.dylib dist/; echo success > dist/build-status.txt; else echo failure > dist/build-status.txt; fi
           cp build.log dist/build.log 2>/dev/null || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -34,5 +34,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: LCPet-dylib
-          path: LCPet.dylib
+          name: LCPet-dylibs
+          path: |
+            LCPet.dylib
+            LCPetGuest.dylib
