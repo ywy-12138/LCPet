@@ -1,6 +1,8 @@
 # LCPet — LiveContainer 桌面养成宠物
 
-一个只做宠物的 LiveContainer 插件（未签名 `dylib`）：一只住在 LiveContainer 里的电子宠物，
+一个只做宠物的 LiveContainer 插件（未签名 `dylib`，双模式：宿主版 `LCPet.dylib`
+走新版 `Tweaks/UIAddOns` 插件管理，guest 版 `LCPetGuest.dylib` 走 `Tweaks/global`）：
+一只住在 LiveContainer 里的电子宠物，
 会饿、会脏、会困、会生病、会长大，摸它有动画，**永不死亡，重病也能救回来**。
 
 没有更新检测、没有联网、没有账号、没有服务器。所有数据只存在本机。
@@ -60,28 +62,62 @@ LiveContainer 本身不发宠物通知；这个插件用的是 iOS 系统的
 
 ## 安装
 
-1. 在 LiveContainer 设置页连续点击版本号 5 次，开启开发者设置，
-   打开「Load Tweaks to LiveContainer Itself」（向 LiveContainer 加载模块）。
-2. 把 `LCPet.dylib` 放入 LiveContainer 的 **Tweaks** 文件夹
-   （可在「文件」App 的 LiveContainer 目录中找到），或在 Tweaks 页导入。
-3. 在 Tweaks 列表中**点击 LCPet 进行签名**（未签名不生效）。
+### 新版 LiveContainer（3.8.17+，有「插件管理」）
+
+1. 把 `LCPet.dylib` 放入 LiveContainer 的 **`Tweaks/UIAddOns`** 文件夹
+   （或在「模块」→ `UIAddOns` 文件夹点 `+` 导入，导入后自动签名；
+   手动放入的点右上角「签名」）。
+2. 把 `LCPetGuest.dylib` 放入 **`Tweaks/global`** 文件夹并同样签名
+   （这份负责宠物在 guest App 里跟随；只装宿主版则宠物只在 LC 主页出现）。
+3. 在「设置 → 插件管理」确认「启用插件」和 LCPet 开关已开；
+   照顾面板也可以从这里点进 LCPet 的设置页打开。
 4. 完全退出并重新启动 LiveContainer，宠物蛋会出现，点它 3 次孵化。
 5. 首次启动会申请通知权限（挂在 LiveContainer 名下）；拒绝后可在
    iOS 设置 → LiveContainer → 通知中重新开启。
 
+### 旧版 LiveContainer（无插件管理）
+
+1. 在 LiveContainer 设置页连续点击版本号 5 次，开启开发者设置，
+   打开「Load Tweaks to LiveContainer Itself」（向 LiveContainer 加载模块）。
+2. 把 `LCPet.dylib` 放入 LiveContainer 的 **Tweaks** 文件夹，或在 Tweaks 页导入，
+   点击进行签名（未签名不生效）。旧版只需这一份，不要放 guest 版。
+3. 完全退出并重新启动 LiveContainer。
+
+### 布偶猫形象素材包（可选）
+
+宠物可在照顾面板「宠物形象」里切换柴犬 / 布偶猫（蓝双色，真实感）/ 大熊猫。
+布偶猫素材包 `LCPet-ragdoll-cat-assets.zip` 解压后把里面的 `assets` 文件夹
+合并到 LiveContainer 的 `Documents/LCPet/assets/`（与狗狗素材共存：
+狗狗是 `anim_*` / `pose_*`，猫是 `cat_anim_*` / `cat_pose_*`，互不覆盖）。
+装好后在面板切到「🐱 布偶猫」即生效，动作与狗狗同构（待机、挥爪、喵叫、
+跳、睡觉、生病、讨食、吃饭、洗澡、飞盘、翻肚皮、行走、尾巴坐边、爬、探头等）。
+没装猫素材包时切过去会回退程序绘制形象。
+
+### 大熊猫形象素材包（可选）
+
+照顾面板「宠物形象」还可切换到大熊猫宝宝（真实感）。素材包
+`LCPet-panda-assets.zip` 解压后把里面的 `assets` 文件夹合并到
+`Documents/LCPet/assets/`（熊猫是 `panda_anim_*` / `panda_pose_*`，
+与狗狗、布偶猫三套共存互不覆盖）。装好后在面板切到「🐼 大熊猫」
+即生效，动作同构（吃竹子、翻肚皮、爬、探头等），叫声台词为「嘤~」。
+没装熊猫素材包时切过去会回退程序绘制形象。
+
 存档位置：`Documents/LCPet/save.plist`（本体与 guest 共用，文件锁 + 原子写）。
-卸载：删除 Tweaks 里的 `LCPet.dylib` 后重启 LiveContainer；存档文件夹可一并删除。
+更新：两份 dylib 一起换新版再分别签名，不要只换一份。
+卸载：删除 `Tweaks/UIAddOns/LCPet.dylib` 和 `Tweaks/global/LCPetGuest.dylib`
+后重启 LiveContainer；存档文件夹可一并删除。
 
 ## 构建
 
-需要 macOS + Xcode（iPhoneOS SDK），产物为 arm64、iOS 15+ 未签名 dylib：
+需要 macOS + Xcode（iPhoneOS SDK），产物为 arm64、iOS 15+ 未签名 dylib 两份
+（宿主版 + guest 版，同一套源码，guest 版 `-DLCPET_GUEST_BUILD` 类名加前缀）：
 
 ```bash
 bash build.sh
 ```
 
 没有 Mac 时可用 GitHub Actions：推送到仓库后 `.github/workflows/build.yml`
-会在 macOS runner 上构建并上传 `LCPet.dylib` artifact。
+会在 macOS runner 上构建并上传两份 dylib artifact。
 
 养成引擎是纯 C（`LCPetEngine.c/.h`），与 UI 分离，可在 Linux/macOS 上直接测试：
 
@@ -95,7 +131,7 @@ bash tests/run_tests.sh
 LCPetEngine.h/.c   纯 C 养成规则：结算、动作、成长、生病、需求预测（可离线测试）
 LCPet.m            UIKit 悬浮宠物、摸摸动画、照顾面板、共享存档、本地通知
 tests/             引擎测试
-build.sh           clang + iPhoneOS SDK 构建单 dylib
+build.sh           clang + iPhoneOS SDK 构建双 dylib（UIAddOns 宿主版 + global guest 版）
 .github/workflows/ GitHub Actions 构建（引擎测试 + dylib）
 ```
 

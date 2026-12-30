@@ -1,6 +1,8 @@
-// LCPet.m — LiveContainer 桌面养成宠物插件（单 dylib，原型）
+// LCPet.m — LiveContainer 桌面养成宠物插件（双模式：UIAddOns 宿主版 + global guest 版）
 // 只做宠物：无更新检测、无联网、无服务器推送。通知为 UserNotifications 本地通知。
 // 养成规则在 LCPetEngine.c（纯 C，可离线测试）；本文件只负责 UI/存档/通知。
+// 双模式说明：新版 LC 宿主进程会同时加载 Tweaks/global 与 Tweaks/UIAddOns 两份，
+// guest 版（-DLCPET_GUEST_BUILD）类名加 Guest 前缀避免重复注册，且在宿主进程直接退出。
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <QuartzCore/QuartzCore.h>
@@ -12,6 +14,17 @@
 #include <math.h>
 #include <stdio.h>
 #include "LCPetEngine.h"
+#ifdef LCPET_GUEST_BUILD
+#define LCPetManager LCPetGuestManager
+#define LCPetNotificationDelegate LCPetGuestNotificationDelegate
+#define LCPetOverlayView LCPetGuestOverlayView
+#define LCPetPanelVC LCPetGuestPanelVC
+#define LCPetView LCPetGuestView
+#define LCPetWindow LCPetGuestWindow
+#define LCPET_WINDOW_CLASS_NAME @"LCPetGuestWindow"
+#else
+#define LCPET_WINDOW_CLASS_NAME @"LCPetWindow"
+#endif
 static NSInteger LCPetHourNow(void) {
     return [NSCalendar.currentCalendar component:NSCalendarUnitHour fromDate:NSDate.date];
 }
@@ -36,9 +49,30 @@ static BOOL LCPetBoolSignal(NSString *name) {
     } @catch (NSException *e) {}
     return NO;
 }
+// 新版 LC 加载 UIAddOns 宿主插件时，guestAppInfo = @{LCTweakFolder: UIAddOns}，
+// 非空但这是宿主进程，绝不能当 guest 信号（LCAppUpdater 就翻过这个车）。
+static NSString *LCPetTweakFolderName(void) {
+    @try {
+        SEL sel = NSSelectorFromString(@"guestAppInfo");
+        if ([NSUserDefaults respondsToSelector:sel]) {
+            id info = ((id (*)(id, SEL))[NSUserDefaults methodForSelector:sel])(
+                NSUserDefaults.class, sel);
+            if ([info isKindOfClass:NSDictionary.class]) {
+                id folder = info[@"LCTweakFolder"];
+                if ([folder isKindOfClass:NSString.class]) return folder;
+            }
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+static BOOL LCPetIsUIAddOnHost(void) {
+    return [LCPetTweakFolderName() isEqualToString:@"UIAddOns"] &&
+           !LCPetBoolSignal(@"isLiveProcess");
+}
 static BOOL LCPetIsGuestProcess(void) {
     // 绝不缓存：constructor/早期调用时 LC 还没设 guest 信号，缓存会把
     // guest 锁死误判成本体（仅桌面不生效根因之一）。每秒 claim 重判。
+    if (LCPetIsUIAddOnHost()) return NO; // UIAddOns 宿主插件：明确本体
     BOOL guest = NO;
     if (LCPetBoolSignal(@"isLiveProcess")) guest = YES; // LCUC 关键信号：LiveProcess 承载 guest
     @try {
@@ -229,14 +263,20 @@ typedef NS_ENUM(NSInteger, LCPetSkin) {
     LCPetSkinRabbit,    // 垂耳兔
     LCPetSkinFrog,      // 青蛙
     LCPetSkinRobot,     // 小机器人
+    LCPetSkinRagdoll,   // 布偶猫（蓝双色，真实感素材包 cat_ 前缀）
+    LCPetSkinPanda,     // 大熊猫宝宝（真实感素材包 panda_ 前缀）
     LCPetSkinCount
 };
 static NSString *LCPetSkinName(NSInteger skin) {
     static NSArray *names;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ names = @[@"Q版猫咪", @"Q版柴犬", @"小熊",
-                                      @"垂耳兔", @"青蛙", @"小机器人"]; });
+                                      @"垂耳兔", @"青蛙", @"小机器人", @"布偶猫", @"大熊猫"]; });
     return (skin >= 0 && skin < LCPetSkinCount) ? names[skin] : names[0];
+}
+// 只开放柴犬/布偶猫/大熊猫三档；旧存档无 skin 或未知值默认柴犬
+static NSInteger LCPetSkinNormalize(NSInteger skin) {
+    return (skin == LCPetSkinRagdoll || skin == LCPetSkinPanda) ? skin : LCPetSkinShiba;
 }
 
 @class LCPetOverlayView;
@@ -292,6 +332,7 @@ static NSString *LCPetSkinName(NSInteger skin) {
 - (void)petTouched;       // 点按/抚摸结束：结算数值并播动画
 - (void)showPanel;
 - (void)ensureOverlay;
+- (void)applyHostInterfaceState; // 宿主接口：启停/界面变化时撤下或恢复悬浮层（guest 版为空操作）
 - (BOOL)desktopOnlyHidesPet; // desktopOnly 且（guest 或不在LC主页）
 - (void)scheduleNotifications;
 - (void)installNotificationDelegateIfNeeded; // 前台横幅：延迟安全安装+转发宿主
@@ -313,12 +354,12 @@ static UIViewController *LCPetTopVC(void) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows)
             if (w.isKeyWindow && w.windowLevel == UIWindowLevelNormal &&
-                ![NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) { win = w; break; }
+                ![NSStringFromClass(w.class) isEqualToString:LCPET_WINDOW_CLASS_NAME]) { win = w; break; }
         if (win) break;
     }
     if (!win) for (UIWindow *w in UIApplication.sharedApplication.windows)
         if (w.windowLevel == UIWindowLevelNormal && !w.hidden &&
-            ![NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) { win = w; break; }
+            ![NSStringFromClass(w.class) isEqualToString:LCPET_WINDOW_CLASS_NAME]) { win = w; break; }
     UIViewController *vc = win.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
@@ -367,7 +408,7 @@ static UIWindow *LCPetHomeWindow(void) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
             if (w.windowLevel != UIWindowLevelNormal) continue;
-            if ([NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) continue;
+            if ([NSStringFromClass(w.class) isEqualToString:LCPET_WINDOW_CLASS_NAME]) continue;
             NSMutableArray *chain = [NSMutableArray array];
             LCPetCollectVCNames(w.rootViewController, chain, 0);
             [names addObject:[NSString stringWithFormat:@"%@%@%@:%@",
@@ -497,7 +538,7 @@ static UIView *LCPetMultitaskView(void) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
             if (w.windowLevel != UIWindowLevelNormal || w.hidden) continue;
-            if ([NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"]) continue;
+            if ([NSStringFromClass(w.class) isEqualToString:LCPET_WINDOW_CLASS_NAME]) continue;
             int budget = 800;
             LCPetScanMulti(w, 0, &budget, &best, &bestPrio);
         }
@@ -527,7 +568,7 @@ static BOOL LCPetIsLCHomeVisible(void) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows)
             if (w.windowLevel == UIWindowLevelNormal && !w.hidden && w.alpha > 0.01 &&
-                ![NSStringFromClass(w.class) isEqualToString:@"LCPetWindow"])
+                ![NSStringFromClass(w.class) isEqualToString:LCPET_WINDOW_CLASS_NAME])
                 front = w; // windows 后到前排序，最后一个是最前
     }
     if (front == home) return YES;
@@ -547,6 +588,44 @@ static BOOL LCPetIsLCHomeVisible(void) {
     }
     return NO;
 }
+
+#ifndef LCPET_GUEST_BUILD
+#pragma mark - 宿主统一插件接口（运行时查找，不链接宿主；旧宿主自动回退）
+
+// personal 宿主的统一接口（LCUITweakHelper，见宿主 docs/AddOnPages.md）：
+// 设置页注册之外补了两件通用能力——插件自己的启停查询/通知、宿主当前
+// 界面状态查询/通知。LCPet 的悬浮层仍是自建窗口（公开 UIKit，不靠宿主
+// 私有符号），但「被关掉时撤下」「整页/设置页打开时不浮在上面」以前只能
+// 靠扫宿主私有类名猜：整页插件的 VC 类名任意，猜不出来；开关关掉后代码
+// 还在进程里，旧版宠物会继续显示。这两件改走接口；接口不存在（旧宿主）
+// 时全部回退到原有类名启发式，行为与旧版一致。guest 跟随（global 版 +
+// claim 心跳 + 多任务小窗扫描）不在接口覆盖内，维持原样。
+static Class LCPetHostHelper(void) {
+    if (!LCPetIsUIAddOnHost()) return nil; // 只在 UIAddOns 宿主模式问宿主
+    static Class helper;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ helper = NSClassFromString(@"LCUITweakHelper"); });
+    return helper;
+}
+// 宿主界面状态：0 unknown / 1 桌面 / 2 设置 / 3 应用源 / 4 插件整页 /
+// 5 单个 app 设置。无接口或宿主还没说返回 -1，调用方回退类名启发式。
+static NSInteger LCPetHostSurface(void) {
+    Class helper = LCPetHostHelper();
+    SEL sel = NSSelectorFromString(@"hostSurface");
+    if (!helper || ![helper respondsToSelector:sel]) return -1;
+    NSInteger surface = ((NSInteger (*)(id, SEL))[helper methodForSelector:sel])(helper, sel);
+    return surface > 0 ? surface : -1;
+}
+// 本插件当前是否启用（总开关 + 自己开关）。无接口返回 YES：旧宿主没有
+// 即时撤下这回事，不能因此把宠物关掉。必须从本 dylib 直接调用，宿主
+// 按调用镜像认归属。
+static BOOL LCPetHostAddOnEnabled(void) {
+    Class helper = LCPetHostHelper();
+    SEL sel = NSSelectorFromString(@"isCurrentAddOnEnabled");
+    if (!helper || ![helper respondsToSelector:sel]) return YES;
+    return ((BOOL (*)(id, SEL))[helper methodForSelector:sel])(helper, sel);
+}
+#endif
 
 #pragma mark - 程序绘制的原创小宠物（无版权素材）
 
@@ -649,6 +728,15 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     LCPetLog(img ? @"shiba-image-ok" : @"shiba-image-nil");
     return img;
 }
+// 形象素材前缀：柴犬保持原名（兼容已有素材包），布偶猫 cat_、大熊猫 panda_，三套共存
+- (NSString *)assetName:(NSString *)name {
+    if (_skin == LCPetSkinRagdoll) return [@"cat_" stringByAppendingString:name];
+    if (_skin == LCPetSkinPanda) return [@"panda_" stringByAppendingString:name];
+    return name;
+}
+- (UIImage *)imageForAsset:(NSString *)name {
+    return [LCPetView imageFromAsset:[self assetName:name]];
+}
 // 帧动画：assets/anim_<name>_00.webp 起连续编号，探测到断号为止
 - (NSArray *)framesForAnim:(NSString *)name {
     if (!_animCache) _animCache = [NSMutableDictionary dictionary];
@@ -656,8 +744,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (cached) return cached == NSNull.null ? nil : cached;
     NSMutableArray *frames = [NSMutableArray array];
     for (int i = 0; i < 256; i++) {
-        NSString *path = [LCPetView assetPath:
-            [NSString stringWithFormat:@"anim_%@_%02d", name, i]];
+        NSString *path = [LCPetView assetPath:[self assetName:
+            [NSString stringWithFormat:@"anim_%@_%02d", name, i]]];
         if (!path) break;
         UIImage *img = [UIImage imageWithContentsOfFile:path];
         if (!img) break;
@@ -925,7 +1013,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         case LCPetExprHungry: { // 讨食帧动画持续一会儿，缺失才静态 pose
             if ([self entryLoop:@"hungry" from:0 to:1 fps:8 seconds:6])
                 return @"hungry-beg";
-            UIImage *img = [LCPetView imageFromAsset:@"pose_hungry"];
+            UIImage *img = [self imageForAsset:@"pose_hungry"];
             if (img) {
                 [self stopAnim]; _poseView.image = img; _poseView.hidden = NO;
                 _poseUntil = NSDate.date.timeIntervalSince1970 + 5;
@@ -1112,8 +1200,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 - (BOOL)isShibaImage {
     // 有帧动画或静态 pose 图就用图片形象，否则回退程序绘制
     if (self.expression == LCPetExprEgg) return NO;
-    return [LCPetView assetPath:@"anim_idle_00"] != nil ||
-           [LCPetView assetPath:@"pose_sit"] != nil;
+    return [LCPetView assetPath:[self assetName:@"anim_idle_00"]] != nil ||
+           [LCPetView assetPath:[self assetName:@"pose_sit"]] != nil;
 }
 - (void)place:(UIImageView *)v frame:(double *)f
        anchorX:(double)ax anchorY:(double)ay {
@@ -1204,7 +1292,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     } else if ([act isEqualToString:@"bark"]) {
         // wave 中段张嘴汪汪两次
         ok = [self playAnim:@"wave" from:0.375 to:0.625 fps:12 loop:NO pingPong:NO then:nil];
-        line = @"汪！"; lineChance = 50;
+        line = _skin == LCPetSkinRagdoll ? @"喵~" : (_skin == LCPetSkinPanda ? @"嘤~" : @"汪！"); lineChance = 50;
     } else if ([act isEqualToString:@"jump"]) {
         // wave 后段跳起落地
         ok = [self playAnim:@"wave" from:0.625 to:1 fps:12 loop:NO pingPong:NO then:nil];
@@ -1297,7 +1385,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     }
     // 帧缺失也别静态 pose=PPT：有 idle 帧就播 idle 动画兜底
     if ([self playAnim:@"idle" from:0 to:1 fps:8 loop:NO pingPong:YES then:nil]) return;
-    UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:name]];
+    UIImage *img = [self imageForAsset:[@"pose_" stringByAppendingString:name]];
     if (!img) return;
     [self stopAnim];
     _poseView.image = img;
@@ -1401,7 +1489,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [self stopAnim];
         _stateKey = key; // stopAnim 清了 key，恢复防每秒重载静态图
         NSString *p = [self poseForExpression];
-        UIImage *img = [LCPetView imageFromAsset:[@"pose_" stringByAppendingString:p]];
+        UIImage *img = [self imageForAsset:[@"pose_" stringByAppendingString:p]];
         if (img) { _poseView.image = img; _poseView.hidden = NO; }
         else if (![key isEqualToString:@"idle"]) // 静态图也缺：退回 idle 帧
             [self playAnim:@"idle" from:0 to:1 fps:8 loop:YES pingPong:YES then:nil];
@@ -1418,9 +1506,15 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     if (becameHappy) [self showPose:@"wave" seconds:1.6]; // 开心挥爪一遍回 idle
 }
 - (void)setSkin:(NSInteger)skin {
-    (void)skin;
-    if (_skin == LCPetSkinShiba && _stateKey) return; // refresh 反复 setSkin 不重启
-    _skin = LCPetSkinShiba;
+    skin = LCPetSkinNormalize(skin); // 只开放柴犬/布偶猫/大熊猫三档
+    if (_skin == skin && _stateKey) return; // refresh 反复 setSkin 不重启
+    BOOL changed = _skin != skin;
+    _skin = skin;
+    if (changed) { // 换形象：旧帧缓存全清，状态动画按新素材重播
+        [self stopAnim];
+        [_animCache removeAllObjects];
+        _stateKey = nil; _poseUntil = 0;
+    }
     [self updateShibaLayers]; [self setNeedsDisplay];
 }
 - (void)setBlinking:(BOOL)b {
@@ -1619,7 +1713,9 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
                           [UIColor colorWithRed:0.72 green:0.52 blue:0.38 alpha:0.9],
                           [UIColor colorWithRed:0.98 green:0.70 blue:0.78 alpha:0.9],
                           [UIColor colorWithRed:0.55 green:0.85 blue:0.55 alpha:0.9],
-                          [UIColor colorWithRed:0.55 green:0.75 blue:0.90 alpha:0.9]][self.skin % LCPetSkinCount];
+                          [UIColor colorWithRed:0.55 green:0.75 blue:0.90 alpha:0.9],
+                          [UIColor colorWithRed:0.65 green:0.70 blue:0.80 alpha:0.9],
+                          [UIColor colorWithRed:0.30 green:0.30 blue:0.32 alpha:0.9]][self.skin % LCPetSkinCount];
         [spot setFill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.34, h*0.30, w*0.16, h*0.13)] fill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.58, h*0.52, w*0.13, h*0.11)] fill];
@@ -1652,14 +1748,18 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [UIColor colorWithRed:0.72 green:0.52 blue:0.38 alpha:1], // 小熊 棕
         [UIColor colorWithRed:0.97 green:0.93 blue:0.94 alpha:1], // 垂耳兔 白
         [UIColor colorWithRed:0.55 green:0.85 blue:0.55 alpha:1], // 青蛙 绿
-        [UIColor colorWithRed:0.82 green:0.86 blue:0.90 alpha:1]];// 小机器人 银灰
+        [UIColor colorWithRed:0.82 green:0.86 blue:0.90 alpha:1], // 小机器人 银灰
+        [UIColor colorWithRed:0.78 green:0.80 blue:0.86 alpha:1], // 布偶猫 蓝灰（素材缺失兜底）
+        [UIColor colorWithRed:0.98 green:0.97 blue:0.94 alpha:1]];// 大熊猫 白（素材缺失兜底）
     NSArray *bellyColors = @[
         [UIColor colorWithRed:1 green:0.96 blue:0.90 alpha:1],
         [UIColor colorWithRed:1 green:0.97 blue:0.92 alpha:1],
         [UIColor colorWithRed:0.90 green:0.78 blue:0.62 alpha:1],
         [UIColor colorWithRed:1 green:0.98 blue:0.98 alpha:1],
         [UIColor colorWithRed:0.92 green:0.98 blue:0.85 alpha:1],
-        [UIColor colorWithRed:0.65 green:0.78 blue:0.88 alpha:1]];
+        [UIColor colorWithRed:0.65 green:0.78 blue:0.88 alpha:1],
+        [UIColor colorWithRed:1 green:0.99 blue:0.98 alpha:1],
+        [UIColor colorWithRed:0.95 green:0.93 blue:0.88 alpha:1]];
     UIColor *body = self.expression == LCPetExprSick
         ? [UIColor colorWithRed:0.78 green:0.86 blue:0.72 alpha:1] : bodyColors[skin];
     UIColor *dark = [UIColor colorWithRed:0.25 green:0.18 blue:0.14 alpha:1];
@@ -1669,7 +1769,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 
     // 耳朵 / 头顶特征
     [body setFill];
-    if (skin == LCPetSkinCat || skin == LCPetSkinShiba) { // 尖耳
+    if (skin == LCPetSkinCat || skin == LCPetSkinShiba || skin == LCPetSkinRagdoll) { // 尖耳
         for (int side = 0; side < 2; side++) {
             CGFloat ex = side == 0 ? w * 0.20 : w * 0.80;
             UIBezierPath *ear = [UIBezierPath bezierPath];
@@ -1685,7 +1785,8 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [inner closePath]; [inner fill];
             [body setFill];
         }
-    } else if (skin == LCPetSkinBear) { // 圆耳
+    } else if (skin == LCPetSkinBear || skin == LCPetSkinPanda) { // 圆耳（熊猫黑耳）
+        if (skin == LCPetSkinPanda) [dark setFill];
         for (int side = 0; side < 2; side++) {
             CGFloat ex = side == 0 ? w * 0.18 : w * 0.82;
             [[UIBezierPath bezierPathWithOvalInRect:
@@ -1949,7 +2050,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     CGRect _folderPanelRect; int _folderMiss, _editMiss; BOOL _folderSqueezed;
     NSTimeInterval _lastScrollSearch; NSTimeInterval _walkWatchSince;
     BOOL _walkFirstDone;
-    UIWindow *_multiWin; BOOL _onMultiWin; NSTimer *_multiFollowTimer;
+    UIWindow *_multiWin; BOOL _onMultiWin; CADisplayLink *_multiFollowLink; CGRect _lastMultiFrame;
     BOOL _dockGuard; BOOL _pillSleep; NSTimeInterval _lastWelcomeAt;
     BOOL _hostInteracting; __weak UIWindow *_monitoredWin;
     UIGestureRecognizer *_tapGR, *_dblGR, *_longPressGR, *_panGR, *_hostLPGR;
@@ -3248,12 +3349,16 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 // 拖小窗实时跟随：30Hz 只读缓存视图 frame 直接贴边（轻量），
 // 旧版 1s 轮询+0.9s 动画跟随必然滞后脱边。状态失效交给 pollScene 掉落。
 - (void)startMultiFollow {
-    if (_multiFollowTimer) return;
-    _multiFollowTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30.0
-        target:self selector:@selector(multiFollowTick) userInfo:nil repeats:YES];
+    if (_multiFollowLink) return;
+    // CADisplayLink 与屏幕刷新同步（ProMotion 自动跟随），比 30Hz NSTimer 贴边更跟手
+    _multiFollowLink = [CADisplayLink displayLinkWithTarget:self
+        selector:@selector(multiFollowTick)];
+    [_multiFollowLink addToRunLoop:NSRunLoop.mainRunLoop
+                           forMode:NSRunLoopCommonModes];
 }
 - (void)stopMultiFollow {
-    [_multiFollowTimer invalidate]; _multiFollowTimer = nil;
+    [_multiFollowLink invalidate]; _multiFollowLink = nil;
+    _lastMultiFrame = CGRectNull;
 }
 - (void)multiFollowTick {
     if (!_onMultiWin) { [self stopMultiFollow]; return; }
@@ -3263,12 +3368,16 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     if (!multiView) { [self pollScene]; return; } // 关窗/最大化走掉落
     CGRect mf = [self.superview convertRect:LCPetMultiFrameInWindow(multiView)
                                    fromView:nil];
+    if (CGRectEqualToRect(mf, _lastMultiFrame)) return; // 窗没动：零布局
+    _lastMultiFrame = mf;
     if (mf.origin.y < 92) { [self pollScene]; return; } // 拖到贴顶回桌面
     CGPoint target = [self multiSeatTargetForFrame:mf];
     if (hypot(target.x - self.center.x, target.y - self.center.y) > 0.5)
         self.center = target;
 }
 - (void)pollScene {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive)
+        return; // 后台零扫描（回前台由 becomeActive/claim 恢复）
     [self installHostTouchMonitor];
     if (_hostInteracting) return; // 用户拖图标/编辑中：暂停一切扫描轮询，绝不抢主线程
     if (_longPressActive || (self.radialView && !self.radialView.hidden)) return;
@@ -3877,7 +3986,33 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     _needLabel.textColor = [UIColor colorWithRed:0.75 green:0.35 blue:0.15 alpha:1];
     y += 38;
 
-    _skinButtons = [NSArray array];
+    UILabel *skinTitle = [self labelAt:CGRectMake(x, y, cw, 24) size:16 bold:YES in:scroll];
+    skinTitle.text = @"宠物形象";
+    y += 30;
+    NSMutableArray *skinBtns = [NSMutableArray array];
+    NSArray *skinDefs = @[@[@"🐶 柴犬", @(LCPetSkinShiba)], @[@"🐱 布偶猫", @(LCPetSkinRagdoll)],
+                          @[@"🐼 大熊猫", @(LCPetSkinPanda)]];
+    for (NSUInteger i = 0; i < skinDefs.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:skinDefs[i][0] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        [b setTitleColor:[UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1]
+                forState:UIControlStateNormal];
+        b.backgroundColor = UIColor.whiteColor;
+        b.layer.cornerRadius = 14;
+        b.tag = [skinDefs[i][1] integerValue];
+        CGFloat bw = (cw - 24) / 3;
+        b.frame = CGRectMake(x + i * (bw + 12), y, bw, 42);
+        [b addTarget:self action:@selector(onSkin:) forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:b]; [skinBtns addObject:b];
+    }
+    _skinButtons = skinBtns;
+    y += 54;
+    UILabel *skinHint = [self labelAt:CGRectMake(x, y, cw, 36) size:13 bold:NO in:scroll];
+    skinHint.numberOfLines = 2;
+    skinHint.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1];
+    skinHint.text = @"布偶猫/大熊猫需要把对应素材包解压到 Documents/LCPet/assets/（cat_/panda_ 前缀，三套共存）；没装素材包时切过去会回退程序绘制。";
+    y += 44;
     UILabel *sizeTitle = [self labelAt:CGRectMake(x, y, cw - 70, 24) size:16 bold:YES in:scroll];
     sizeTitle.text = @"宠物大小";
     _sizeValueLabel = [self labelAt:CGRectMake(x + cw - 70, y, 70, 24) size:15 bold:NO in:scroll];
@@ -4190,11 +4325,15 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     LCPetManager.shared.panelOpen = NO;
     [LCPetManager.shared.overlay startSceneWatch];
     [LCPetManager.shared ensureOverlay];
-    [self dismissViewControllerAnimated:YES completion:nil];
+    // 双击宠物打开是 modal present；插件管理设置页打开是 push，分别关闭
+    if (self.navigationController && !self.presentingViewController)
+        [self.navigationController popViewControllerAnimated:YES];
+    else
+        [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
-    if (self.isBeingDismissed) {
+    if (self.isBeingDismissed || self.isMovingFromParentViewController) {
         LCPetManager.shared.panelOpen = NO;
         [LCPetManager.shared.overlay startSceneWatch];
         [LCPetManager.shared ensureOverlay];
@@ -4252,6 +4391,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     BOOL _started;
     BOOL _saveLoaded; // 读档完成前 overlay 一律隐藏，防闪现/蛋闪现
     BOOL _wasHomeVisible; BOOL _farewellPending; NSTimeInterval _awaySince; BOOL _entryPlaced;
+    BOOL _hostAddOnDisabled; // 宿主接口说本插件被关：悬浮层撤下，claim/ensure 不再显示
 }
 + (instancetype)shared {
     static LCPetManager *m;
@@ -4261,8 +4401,17 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (BOOL)isGuest { return LCPetIsGuestProcess(); } // 动态重判，信号晚到也能纠正
 - (BOOL)desktopOnlyHidesPet {
+    if (_hostAddOnDisabled) return YES; // 宿主里被关：哪种模式都不显示
     if (!_desktopOnly) return NO;
     if (LCPetMultitaskView()) return NO; // 多任务小窗在：宠物坐窗口边，不隐藏
+#ifndef LCPET_GUEST_BUILD
+    // 宿主明说当前不是桌面（设置/应用源/插件整页/app 设置盖在桌面上）：
+    // 直接隐藏。整页插件 VC 类名任意，旧类名否决认不出来，宠物会浮在
+    // 整页上；接口说桌面时仍走下面的窗口判定，guest 最大化盖住桌面
+    // 不在接口报告范围内（见 LCPetHostSurface 注释）。
+    NSInteger surface = LCPetHostSurface();
+    if (surface > 1) return YES;
+#endif
     return !LCPetIsLCHomeVisible(); // 主页窗口在才显示；guest进程无主页窗口
 }
 - (instancetype)init {
@@ -4286,6 +4435,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     if (dict[@"desktopOnly"]) _desktopOnly = [dict[@"desktopOnly"] boolValue];
     if (dict[@"allowEmptyAreas"]) _allowEmptyAreas = [dict[@"allowEmptyAreas"] boolValue];
     if (dict[@"petScale"]) _petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
+    if (dict[@"skin"]) _skin = LCPetSkinNormalize([dict[@"skin"] integerValue]);
     if (dict[@"stage"]) { // 存档确实有阶段才采用；新档保持默认蛋
         LCPetState st;
         LCPetStateFromDict(&st, dict, (LCPetTime)NSDate.date.timeIntervalSince1970);
@@ -4329,6 +4479,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     if (block) block(&s, dict);
     if (!dict[@"desktopOnly"]) dict[@"desktopOnly"] = @(_desktopOnly); // 键不能丢/被写没
     if (!dict[@"allowEmptyAreas"]) dict[@"allowEmptyAreas"] = @(_allowEmptyAreas);
+    if (!dict[@"skin"]) dict[@"skin"] = @(_skin); // 形象键不能被写没
     LCPetStateToDict(&s, dict);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
         format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
@@ -4341,7 +4492,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         self.desktopOnly = [dict[@"desktopOnly"] boolValue];
     if (dict[@"allowEmptyAreas"])
         self.allowEmptyAreas = [dict[@"allowEmptyAreas"] boolValue];
-    _skin = LCPetSkinShiba; // 只保留柴犬形象；用 ivar 避免触发 setSkin 递归
+    _skin = LCPetSkinNormalize([dict[@"skin"] integerValue]); // 用 ivar 避免触发 setSkin 递归
     if (dict[@"petScale"]) self.petScale = MAX(0.6, MIN(1.8, [dict[@"petScale"] doubleValue]));
     _saveLoaded = YES;
     [self.overlay refreshFromState:&s];
@@ -4357,6 +4508,21 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     if (_started) return;
     _started = YES;
     LCPetLog(@"start-begin");
+#ifndef LCPET_GUEST_BUILD
+    // 宿主统一接口通知：启停变化、界面切换都即时落地，不等 claim 轮询。
+    // 旧宿主不发这两个通知，观察者无害；名字与宿主头文件常量一致。
+    __weak LCPetManager *weakMgrHost = self;
+    for (NSString *name in @[@"LCUIAddOnEnabledStateDidChangeNotification",
+                             @"LCUIHostSurfaceDidChangeNotification"]) {
+        [NSNotificationCenter.defaultCenter
+            addObserverForName:name object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) {
+                        [weakMgrHost applyHostInterfaceState];
+                    }];
+    }
+    _hostAddOnDisabled = !LCPetHostAddOnEnabled();
+#endif
     [self peekSave]; // 先读 desktopOnly/stage，再决定显不显示、显示什么
     LCPetLogIdentity(self.desktopOnly);
     self.overlay = [[LCPetOverlayView alloc] initWithFrame:CGRectMake(0, 0, 160, 150)];
@@ -4495,8 +4661,37 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         LCPetLog(@"notif-delegate-install-exception"); // 装不上不崩，通知仍可送达
     }
 }
+// 宿主接口状态落地：被关（自己开关/总开关/被删）立刻撤下悬浮层并停
+// 轮询，重新打开由通知/claim 复查恢复；界面切到非桌面页时仅桌面模式
+// 立刻隐藏（不等 claim 的送行，免得浮在整页/设置页上挥爪）。旧宿主无
+// 接口时 LCPetHostAddOnEnabled 恒 YES、界面恒未知，这里恒为空操作。
+- (void)applyHostInterfaceState {
+#ifndef LCPET_GUEST_BUILD
+    BOOL disabled = !LCPetHostAddOnEnabled();
+    if (disabled != _hostAddOnDisabled) {
+        _hostAddOnDisabled = disabled;
+        LCPetLog(disabled ? @"host-addon-disabled" : @"host-addon-enabled");
+    }
+    if (_hostAddOnDisabled || self.desktopOnlyHidesPet) {
+        [self.overlay hideRadialMenu];
+        [self.overlay stopSceneWatch];
+        if (self.overlay.walking) [self.overlay stopWalk];
+        self.overlay.hidden = YES;
+        if (self.petWindow) self.petWindow.hidden = YES;
+        return;
+    }
+    if (_started && !self.panelOpen) [self ensureOverlay];
+#endif
+}
 - (void)ensureOverlay {
     if (!self.overlay) return;
+    if (_hostAddOnDisabled) { // 宿主里被关：不 attach 不显示，恢复靠接口通知/claim 复查
+        [self.overlay hideRadialMenu];
+        if (self.overlay.walking) [self.overlay stopWalk];
+        self.overlay.hidden = YES;
+        if (self.petWindow) self.petWindow.hidden = YES;
+        return;
+    }
     if (self.panelOpen) { // 面板期间零扫描零轮询，宠物窗藏起不压面板
         if (self.overlay.walking) [self.overlay stopWalk];
         self.overlay.hidden = YES;
@@ -4580,6 +4775,13 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (void)onClaimTick {
     if (self.overlay.hostInteracting) return; // 拖图标中 claim 全停，松手下一秒恢复
+#ifndef LCPET_GUEST_BUILD
+    // 宿主启停复查（通知之外的兜底：文件管理器改名、错过通知）：被关
+    // 就撤下并停在这里，重新打开下一拍自动恢复。旧宿主恒启用，无影响。
+    BOOL hostDisabled = !LCPetHostAddOnEnabled();
+    if (hostDisabled != _hostAddOnDisabled) [self applyHostInterfaceState];
+    if (_hostAddOnDisabled) return;
+#endif
     static BOOL loggedClaim = NO;
     if (!loggedClaim) { loggedClaim = YES; LCPetLog(@"claim-tick-first"); }
     { // 跟上 desktopOnly 开关（只读这一项）：1.5s 读一次存档，免 0.5s 文件 IO 抢主线程
@@ -4627,17 +4829,34 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         _awaySince = 0;
     }
     if (self.isGuest) {
-        // guest 认领：写心跳，本体见新鲜心跳自动隐藏自己的宠物
-        NSDictionary *claim = @{@"ts": @(NSDate.date.timeIntervalSince1970),
-                                @"pid": @(NSProcessInfo.processInfo.processIdentifier)};
-        NSData *data = [NSPropertyListSerialization dataWithPropertyList:claim
-            format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
-        [data writeToFile:LCPetClaimPath() atomically:YES];
+        // guest 认领心跳：2.5s 写一次（原 1s 原子写 plist 太费 IO），
+        // 本体新鲜窗口放宽到 7s 配套，显隐延迟用户无感、不会闪烁。
+        static NSTimeInterval lastClaimWriteAt;
+        NSTimeInterval nowC = NSDate.date.timeIntervalSince1970;
+        if (nowC - lastClaimWriteAt >= 2.5) {
+            lastClaimWriteAt = nowC;
+            NSDictionary *claim = @{@"ts": @(nowC),
+                                    @"pid": @(NSProcessInfo.processInfo.processIdentifier)};
+            NSData *data = [NSPropertyListSerialization dataWithPropertyList:claim
+                format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+            [data writeToFile:LCPetClaimPath() atomically:YES];
+        }
         if (!self.panelOpen) self.overlay.hidden = NO;
     } else {
-        NSDictionary *claim = [NSDictionary dictionaryWithContentsOfFile:LCPetClaimPath()];
-        NSTimeInterval ts = [claim[@"ts"] doubleValue];
-        BOOL guestActive = ts > 0 && NSDate.date.timeIntervalSince1970 - ts < 4.0;
+        // 本体读心跳：先 stat mtime，没变就不读文件（原每秒全读 plist）
+        static NSDate *lastClaimMtime; static NSTimeInterval lastClaimTs;
+        NSDictionary *attrs = [NSFileManager.defaultManager
+            attributesOfItemAtPath:LCPetClaimPath() error:NULL];
+        NSDate *mtime = attrs[NSFileModificationDate];
+        if (mtime && ![mtime isEqualToDate:lastClaimMtime]) {
+            lastClaimMtime = mtime;
+            NSDictionary *claim = [NSDictionary dictionaryWithContentsOfFile:LCPetClaimPath()];
+            lastClaimTs = [claim[@"ts"] doubleValue];
+        } else if (!mtime) {
+            lastClaimMtime = nil; lastClaimTs = 0;
+        }
+        BOOL guestActive = lastClaimTs > 0 &&
+            NSDate.date.timeIntervalSince1970 - lastClaimTs < 7.0;
         self.overlay.hidden = (!self.desktopOnly && guestActive) || self.panelOpen;
     }
 }
@@ -4701,7 +4920,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 
 - (void)setSkin:(NSInteger)skin {
-    (void)skin; skin = LCPetSkinShiba;
+    skin = LCPetSkinNormalize(skin);
     [self updateOffline:NO block:^(LCPetState *s, NSMutableDictionary *extra) {
         extra[@"skin"] = @(skin);
     }];
@@ -4901,6 +5120,33 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 
 #pragma mark - 入口（延迟到前台 Active 才初始化，后台零启动）
 
+#ifndef LCPET_GUEST_BUILD
+// 新版 LC 插件管理设置页：运行时查找 LCUITweakHelper 注册，不链接宿主、
+// 旧版 LC 没有这个类就静默跳过。builder 在用户打开设置页时才被调用。
+// 统一接口下设置页注册原样保留兼容（LCPet 不注册整页、桌面无图标），
+// 悬浮层改走接口的启停/界面状态（见 LCPetHostSurface 一节）。
+static void LCPetRegisterSettingsPage(void) {
+    if (!LCPetIsUIAddOnHost()) return; // 只在 UIAddOns 宿主模式注册
+    Class helper = NSClassFromString(@"LCUITweakHelper");
+    SEL sel = NSSelectorFromString(@"registerSettingsPage:");
+    if (!helper || ![helper respondsToSelector:sel]) return;
+    UIViewController * (^builder)(void) = ^UIViewController * {
+        LCPetManager *mgr = LCPetManager.shared;
+        mgr.panelOpen = YES;
+        [mgr.overlay hideRadialMenu];
+        [mgr.overlay stopWalk];
+        [mgr.overlay stopSceneWatch];
+        mgr.overlay.hidden = YES;
+        if (mgr.petWindow) mgr.petWindow.hidden = YES;
+        [mgr updateOffline:NO block:nil];
+        LCPetPanelVC *panel = [[LCPetPanelVC alloc] init];
+        panel.title = @"LCPet 宠物";
+        return panel;
+    };
+    ((void (*)(id, SEL, id))[helper methodForSelector:sel])(helper, sel, builder);
+}
+#endif
+
 static void LCPetBootstrap(void) {
     LCPetLog(@"bootstrap");
     // LiveProcess 本身是 .appex，但承载真实 UI，必须允许；普通扩展才跳过。
@@ -4924,6 +5170,13 @@ static void LCPetBootstrap(void) {
     });
 }
 __attribute__((constructor)) static void LCPetConstructor(void) {
+#ifdef LCPET_GUEST_BUILD
+    // guest 版放在 Tweaks/global，宿主进程也会加载到它：宿主里直接退出，
+    // 主页宠物由 UIAddOns 的宿主版负责，避免双份宠物/双定时器。
+    if (!LCPetIsGuestProcess()) return;
+#else
+    LCPetRegisterSettingsPage();
+#endif
     LCPetLog(@"constructor");
     // dylib 被加载时只注册观察者：快捷指令/AppIntent 后台拉起时不装宠物、
     // 不起定时器、不申请通知权限，等宿主真正进入前台再初始化。
