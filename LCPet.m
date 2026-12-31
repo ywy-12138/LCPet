@@ -265,19 +265,27 @@ typedef NS_ENUM(NSInteger, LCPetSkin) {
     LCPetSkinRobot,     // 小机器人
     LCPetSkinRagdoll,   // 布偶猫（蓝双色，真实感素材包 cat_ 前缀）
     LCPetSkinPanda,     // 大熊猫宝宝（真实感素材包 panda_ 前缀）
+    LCPetSkinBeauty,    // 海边妹子（真人漫剧风，素材包 girl_ 前缀）
+    LCPetSkinTiger,     // 白老虎（幼年 tiger_cub_ / 成年 tiger_ 两套素材包，按成长阶段切换）
+    LCPetSkinRealShiba, // 真实柴犬（赤柴，幼年 rshiba_cub_ / 成年 rshiba_；与卡通柴犬 LCPetSkinShiba 并存）
     LCPetSkinCount
 };
 static NSString *LCPetSkinName(NSInteger skin) {
     static NSArray *names;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ names = @[@"Q版猫咪", @"Q版柴犬", @"小熊",
-                                      @"垂耳兔", @"青蛙", @"小机器人", @"布偶猫", @"大熊猫"]; });
+    dispatch_once(&once, ^{ names = @[@"Q版猫咪", @"卡通柴犬", @"小熊",
+                                      @"垂耳兔", @"青蛙", @"小机器人", @"布偶猫", @"大熊猫", @"海边妹子", @"白老虎", @"真实柴犬"]; });
     return (skin >= 0 && skin < LCPetSkinCount) ? names[skin] : names[0];
 }
-// 只开放柴犬/布偶猫/大熊猫三档；旧存档无 skin 或未知值默认柴犬
+// 只开放卡通柴犬/布偶猫/大熊猫/海边妹子/白老虎/真实柴犬六档；旧存档无 skin 或未知值默认卡通柴犬
 static NSInteger LCPetSkinNormalize(NSInteger skin) {
-    return (skin == LCPetSkinRagdoll || skin == LCPetSkinPanda) ? skin : LCPetSkinShiba;
+    return (skin == LCPetSkinRagdoll || skin == LCPetSkinPanda ||
+            skin == LCPetSkinBeauty || skin == LCPetSkinTiger ||
+            skin == LCPetSkinRealShiba) ? skin : LCPetSkinShiba;
 }
+// 成长阶段形象：幼年形态（蛋/幼年/儿童）用 <前缀>cub_ 素材，少年/成年用 <前缀> 素材；
+// 没有幼年包的形象自动回退原前缀（见 LCPetView assetName: 的素材探测）。
+static BOOL LCPetStageIsCub(NSInteger stage) { return stage <= LCPetStageChild; }
 
 @class LCPetOverlayView;
 // 宠物专用透明窗口：不依赖宿主 key window 是否就绪/层级，默认直接显示在桌面上。
@@ -636,6 +644,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 
 @interface LCPetView : UIView
 @property (nonatomic) NSInteger skin; // LCPetSkin
+@property (nonatomic) NSInteger stage; // LCPetStage，决定幼年/成年素材（跨阶段自动换形象）
 @property (nonatomic) LCPetExpression expression;
 @property (nonatomic) BOOL blinking;
 @property (nonatomic) int eggTaps;
@@ -728,11 +737,29 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     LCPetLog(img ? @"shiba-image-ok" : @"shiba-image-nil");
     return img;
 }
-// 形象素材前缀：柴犬保持原名（兼容已有素材包），布偶猫 cat_、大熊猫 panda_，三套共存
+// 形象素材前缀：柴犬保持原名（兼容已有素材包），布偶猫 cat_、大熊猫 panda_、
+// 海边妹子 girl_、白老虎 tiger_，多套共存。幼年阶段（蛋/幼年/儿童）优先用
+// <前缀>cub_ 幼年包（如白老虎 tiger_cub_），探测不到幼年素材时回退原前缀，
+// 这样以后给任何形象补幼年包只需放素材、不用改代码。
+- (NSString *)skinAssetPrefix {
+    if (_skin == LCPetSkinRagdoll) return @"cat_";
+    if (_skin == LCPetSkinPanda) return @"panda_";
+    if (_skin == LCPetSkinBeauty) return @"girl_";
+    if (_skin == LCPetSkinTiger) return @"tiger_";
+    if (_skin == LCPetSkinRealShiba) return @"rshiba_";
+    return @""; // 卡通柴犬保持原名
+}
+- (BOOL)usesCubAssets {
+    if (_skin == LCPetSkinShiba) return NO; // 卡通柴犬各阶段保持原样，即使 assets 残留旧 cub_ 文件也不切
+    if (!LCPetStageIsCub(_stage)) return NO;
+    NSString *cub = [[self skinAssetPrefix] stringByAppendingString:@"cub_"];
+    return [LCPetView assetPath:[cub stringByAppendingString:@"anim_idle_00"]] != nil ||
+           [LCPetView assetPath:[cub stringByAppendingString:@"pose_sit"]] != nil;
+}
 - (NSString *)assetName:(NSString *)name {
-    if (_skin == LCPetSkinRagdoll) return [@"cat_" stringByAppendingString:name];
-    if (_skin == LCPetSkinPanda) return [@"panda_" stringByAppendingString:name];
-    return name;
+    NSString *prefix = [self skinAssetPrefix];
+    if ([self usesCubAssets]) prefix = [prefix stringByAppendingString:@"cub_"];
+    return [prefix stringByAppendingString:name];
 }
 - (UIImage *)imageForAsset:(NSString *)name {
     return [LCPetView imageFromAsset:[self assetName:name]];
@@ -1292,7 +1319,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     } else if ([act isEqualToString:@"bark"]) {
         // wave 中段张嘴汪汪两次
         ok = [self playAnim:@"wave" from:0.375 to:0.625 fps:12 loop:NO pingPong:NO then:nil];
-        line = _skin == LCPetSkinRagdoll ? @"喵~" : (_skin == LCPetSkinPanda ? @"嘤~" : @"汪！"); lineChance = 50;
+        line = _skin == LCPetSkinRagdoll ? @"喵~" : (_skin == LCPetSkinPanda ? @"嘤~" : (_skin == LCPetSkinBeauty ? @"嗯~" : (_skin == LCPetSkinTiger ? (LCPetStageIsCub(_stage) ? @"嗷呜~" : @"吼~") : (_skin == LCPetSkinRealShiba && LCPetStageIsCub(_stage) ? @"汪呜~" : @"汪！")))); lineChance = 50;
     } else if ([act isEqualToString:@"jump"]) {
         // wave 后段跳起落地
         ok = [self playAnim:@"wave" from:0.625 to:1 fps:12 loop:NO pingPong:NO then:nil];
@@ -1505,8 +1532,18 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
     _expression = e; [self updateShibaLayers]; [self setNeedsDisplay];
     if (becameHappy) [self showPose:@"wave" seconds:1.6]; // 开心挥爪一遍回 idle
 }
+- (void)setStage:(NSInteger)stage {
+    BOOL wasCub = LCPetStageIsCub(_stage), isCub = LCPetStageIsCub(stage);
+    _stage = stage;
+    if (wasCub == isCub) return; // 同形态内阶段变化不换素材
+    // 长大了/回到幼年：旧形态帧缓存全清，状态动画按新形态素材重播
+    [self stopAnim];
+    [_animCache removeAllObjects];
+    _stateKey = nil; _poseUntil = 0;
+    [self updateShibaLayers]; [self setNeedsDisplay];
+}
 - (void)setSkin:(NSInteger)skin {
-    skin = LCPetSkinNormalize(skin); // 只开放柴犬/布偶猫/大熊猫三档
+    skin = LCPetSkinNormalize(skin); // 只开放六档（卡通柴犬/真实柴犬/布偶猫/大熊猫/海边妹子/白老虎）
     if (_skin == skin && _stateKey) return; // refresh 反复 setSkin 不重启
     BOOL changed = _skin != skin;
     _skin = skin;
@@ -1715,7 +1752,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
                           [UIColor colorWithRed:0.55 green:0.85 blue:0.55 alpha:0.9],
                           [UIColor colorWithRed:0.55 green:0.75 blue:0.90 alpha:0.9],
                           [UIColor colorWithRed:0.65 green:0.70 blue:0.80 alpha:0.9],
-                          [UIColor colorWithRed:0.30 green:0.30 blue:0.32 alpha:0.9]][self.skin % LCPetSkinCount];
+                          [UIColor colorWithRed:0.30 green:0.30 blue:0.32 alpha:0.9],
+                          [UIColor colorWithRed:0.98 green:0.80 blue:0.70 alpha:0.9],
+                          [UIColor colorWithRed:0.75 green:0.75 blue:0.78 alpha:0.9],
+                          [UIColor colorWithRed:0.95 green:0.62 blue:0.35 alpha:0.9]][self.skin % LCPetSkinCount];
         [spot setFill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.34, h*0.30, w*0.16, h*0.13)] fill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.58, h*0.52, w*0.13, h*0.11)] fill];
@@ -1750,7 +1790,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [UIColor colorWithRed:0.55 green:0.85 blue:0.55 alpha:1], // 青蛙 绿
         [UIColor colorWithRed:0.82 green:0.86 blue:0.90 alpha:1], // 小机器人 银灰
         [UIColor colorWithRed:0.78 green:0.80 blue:0.86 alpha:1], // 布偶猫 蓝灰（素材缺失兜底）
-        [UIColor colorWithRed:0.98 green:0.97 blue:0.94 alpha:1]];// 大熊猫 白（素材缺失兜底）
+        [UIColor colorWithRed:0.98 green:0.97 blue:0.94 alpha:1], // 大熊猫 白（素材缺失兜底）
+        [UIColor colorWithRed:0.99 green:0.88 blue:0.78 alpha:1], // 海边妹子 肤色（素材缺失兜底）
+        [UIColor colorWithRed:0.97 green:0.96 blue:0.94 alpha:1], // 白老虎 雪白（素材缺失兜底）
+        [UIColor colorWithRed:0.94 green:0.60 blue:0.32 alpha:1]];// 真实柴犬 赤柴橙（素材缺失兜底）
     NSArray *bellyColors = @[
         [UIColor colorWithRed:1 green:0.96 blue:0.90 alpha:1],
         [UIColor colorWithRed:1 green:0.97 blue:0.92 alpha:1],
@@ -1759,7 +1802,10 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
         [UIColor colorWithRed:0.92 green:0.98 blue:0.85 alpha:1],
         [UIColor colorWithRed:0.65 green:0.78 blue:0.88 alpha:1],
         [UIColor colorWithRed:1 green:0.99 blue:0.98 alpha:1],
-        [UIColor colorWithRed:0.95 green:0.93 blue:0.88 alpha:1]];
+        [UIColor colorWithRed:0.95 green:0.93 blue:0.88 alpha:1],
+        [UIColor colorWithRed:1 green:0.98 blue:0.95 alpha:1],
+        [UIColor colorWithRed:0.92 green:0.91 blue:0.89 alpha:1],
+        [UIColor colorWithRed:1 green:0.97 blue:0.92 alpha:1]];
     UIColor *body = self.expression == LCPetExprSick
         ? [UIColor colorWithRed:0.78 green:0.86 blue:0.72 alpha:1] : bodyColors[skin];
     UIColor *dark = [UIColor colorWithRed:0.25 green:0.18 blue:0.14 alpha:1];
@@ -1769,7 +1815,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
 
     // 耳朵 / 头顶特征
     [body setFill];
-    if (skin == LCPetSkinCat || skin == LCPetSkinShiba || skin == LCPetSkinRagdoll) { // 尖耳
+    if (skin == LCPetSkinCat || skin == LCPetSkinShiba || skin == LCPetSkinRagdoll || skin == LCPetSkinRealShiba) { // 尖耳
         for (int side = 0; side < 2; side++) {
             CGFloat ex = side == 0 ? w * 0.20 : w * 0.80;
             UIBezierPath *ear = [UIBezierPath bezierPath];
@@ -1785,7 +1831,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [inner closePath]; [inner fill];
             [body setFill];
         }
-    } else if (skin == LCPetSkinBear || skin == LCPetSkinPanda) { // 圆耳（熊猫黑耳）
+    } else if (skin == LCPetSkinBear || skin == LCPetSkinPanda || skin == LCPetSkinTiger) { // 圆耳（熊猫黑耳）
         if (skin == LCPetSkinPanda) [dark setFill];
         for (int side = 0; side < 2; side++) {
             CGFloat ex = side == 0 ? w * 0.18 : w * 0.82;
@@ -1846,7 +1892,7 @@ typedef NS_ENUM(NSInteger, LCPetExpression) {
             [stripe addLineToPoint:CGPointMake(w*(0.50 + i*0.09), h*0.32)];
             stripe.lineWidth = 3; stripe.lineCapStyle = kCGLineCapRound; [stripe stroke];
         }
-    } else if (skin == LCPetSkinShiba) { // 白口鼻 + 豆豆眉
+    } else if (skin == LCPetSkinShiba || skin == LCPetSkinRealShiba) { // 白口鼻 + 豆豆眉
         [[UIColor colorWithRed:1 green:0.97 blue:0.92 alpha:1] setFill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.34, h*0.48, w*0.32, h*0.24)] fill];
         [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(w*0.29, h*0.32, w*0.09, h*0.05)] fill];
@@ -3615,6 +3661,7 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
 }
 - (void)refreshFromState:(const LCPetState *)s {
     self.petView.skin = LCPetManager.shared.skin;
+    self.petView.stage = s->stage; // 幼年/成年素材切换（跨形态自动清缓存重播）
     self.petView.eggTaps = s->eggTaps;
     self.petView.weightScale = 0.9 + (s->weight - 10) / 110.0 * 0.35; // 10→0.9, 120→1.25
     LCPetExpression e = LCPetExprNormal;
@@ -3990,29 +4037,32 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     skinTitle.text = @"宠物形象";
     y += 30;
     NSMutableArray *skinBtns = [NSMutableArray array];
-    NSArray *skinDefs = @[@[@"🐶 柴犬", @(LCPetSkinShiba)], @[@"🐱 布偶猫", @(LCPetSkinRagdoll)],
-                          @[@"🐼 大熊猫", @(LCPetSkinPanda)]];
+    NSArray *skinDefs = @[@[@"🐶 卡通柴犬", @(LCPetSkinShiba)], @[@"🐕 真实柴犬", @(LCPetSkinRealShiba)],
+                          @[@"🐱 布偶猫", @(LCPetSkinRagdoll)], @[@"🐼 大熊猫", @(LCPetSkinPanda)],
+                          @[@"👧 海边妹子", @(LCPetSkinBeauty)], @[@"🐯 白老虎", @(LCPetSkinTiger)]];
     for (NSUInteger i = 0; i < skinDefs.count; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         [b setTitle:skinDefs[i][0] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        b.titleLabel.adjustsFontSizeToFitWidth = YES;
+        b.titleLabel.minimumScaleFactor = 0.7;
         [b setTitleColor:[UIColor colorWithRed:0.2 green:0.16 blue:0.12 alpha:1]
                 forState:UIControlStateNormal];
         b.backgroundColor = UIColor.whiteColor;
         b.layer.cornerRadius = 14;
         b.tag = [skinDefs[i][1] integerValue];
-        CGFloat bw = (cw - 24) / 3;
-        b.frame = CGRectMake(x + i * (bw + 12), y, bw, 42);
+        CGFloat bw = (cw - 24) / 3; // 六档两行三列，按钮够宽不截断
+        b.frame = CGRectMake(x + (i % 3) * (bw + 12), y + (i / 3) * 54, bw, 42);
         [b addTarget:self action:@selector(onSkin:) forControlEvents:UIControlEventTouchUpInside];
         [scroll addSubview:b]; [skinBtns addObject:b];
     }
     _skinButtons = skinBtns;
-    y += 54;
-    UILabel *skinHint = [self labelAt:CGRectMake(x, y, cw, 36) size:13 bold:NO in:scroll];
-    skinHint.numberOfLines = 2;
+    y += 108; // 两行按钮
+    UILabel *skinHint = [self labelAt:CGRectMake(x, y, cw, 52) size:13 bold:NO in:scroll];
+    skinHint.numberOfLines = 3;
     skinHint.textColor = [UIColor colorWithRed:0.45 green:0.38 blue:0.3 alpha:1];
-    skinHint.text = @"布偶猫/大熊猫需要把对应素材包解压到 Documents/LCPet/assets/（cat_/panda_ 前缀，三套共存）；没装素材包时切过去会回退程序绘制。";
-    y += 44;
+    skinHint.text = @"真实柴犬/布偶猫/大熊猫/海边妹子/白老虎需要把对应素材包解压到 Documents/LCPet/assets/（rshiba_/cat_/panda_/girl_/tiger_ 前缀，多套共存）；真实柴犬/布偶猫/大熊猫/白老虎都有幼年包（rshiba_cub_/cat_cub_/panda_cub_/tiger_cub_），幼年阶段自动显示幼崽、长大自动换成年形象；卡通柴犬保持原样不切幼年。没装素材包时切过去会回退程序绘制。";
+    y += 60;
     UILabel *sizeTitle = [self labelAt:CGRectMake(x, y, cw - 70, 24) size:16 bold:YES in:scroll];
     sizeTitle.text = @"宠物大小";
     _sizeValueLabel = [self labelAt:CGRectMake(x + cw - 70, y, 70, 24) size:15 bold:NO in:scroll];
@@ -4156,6 +4206,12 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
         else age = [NSString stringWithFormat:@"%.1f 天大", secs / 86400];
     }
     NSString *form = s.adultForm ? [NSString stringWithUTF8String:LCPetFormName(s.adultForm)] : @"";
+    if (m.skin == LCPetSkinTiger || m.skin == LCPetSkinRealShiba) // 面板标明当前是幼年还是成年形象
+        form = [form stringByAppendingString:
+            [NSString stringWithFormat:@"%@%@",
+                m.skin == LCPetSkinTiger ? @"白老虎" : @"真实柴犬",
+                s.stage == LCPetStageEgg ? @"·蛋" :
+                (LCPetStageIsCub(s.stage) ? @"·幼年" : @"·成年")]];
     _subLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · 性格「%@」· 成长 %.0f · 体重 %.0f · 便便 %d 堆",
         [NSString stringWithUTF8String:LCPetStageName(s.stage)],
         form.length ? [NSString stringWithFormat:@"（%@）", form] : @"",
@@ -4928,7 +4984,11 @@ static const LCPetIconLayout kLCPetIconLayouts[] = {
     LCPetState s = self.state;
     [self.overlay refreshFromState:&s];
     [self.overlay playPettingAnimation];
-    [self.overlay showBubble:[NSString stringWithFormat:@"换成%@啦！", LCPetSkinName(skin)]
+    NSString *skinLabel = LCPetSkinName(skin);
+    if (skin == LCPetSkinTiger || skin == LCPetSkinRealShiba)
+        skinLabel = [skinLabel stringByAppendingString:
+            LCPetStageIsCub(s.stage) ? @"·幼年" : @"·成年"];
+    [self.overlay showBubble:[NSString stringWithFormat:@"换成%@啦！", skinLabel]
                      seconds:2];
 }
 - (void)applyPetScale:(double)scale persist:(BOOL)persist {
